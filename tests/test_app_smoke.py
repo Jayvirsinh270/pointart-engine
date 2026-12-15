@@ -1,0 +1,88 @@
+"""Headless smoke tests for the PySide6 desktop UI and layer separation."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication, QGraphicsScene
+
+from app.canvas import build_canvas_layers
+from app.main_window import MainWindow
+from engine.pipeline import PipelineConfig, run_point_pipeline, run_prompt_pipeline
+
+
+def _get_qapp() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def test_canvas_layers_build_and_toggle_visibility() -> None:
+    """build_canvas_layers creates 4 toggleable groups from a PipelineResult."""
+    _get_qapp()
+    result = run_point_pipeline(PipelineConfig(point_count=60, seed=42))
+    scene = QGraphicsScene()
+    layers = build_canvas_layers(scene, result)
+
+    assert layers.points_group.isVisible()
+    assert layers.edges_group.isVisible()
+    assert layers.clusters_group.isVisible()
+    assert layers.boundaries_group.isVisible()
+
+    layers.set_visibility(
+        show_points=False,
+        show_edges=True,
+        show_clusters=False,
+        show_boundaries=True,
+    )
+    assert not layers.points_group.isVisible()
+    assert layers.edges_group.isVisible()
+    assert not layers.clusters_group.isVisible()
+    assert layers.boundaries_group.isVisible()
+
+
+def test_main_window_initializes_and_applies_pipeline_result() -> None:
+    """MainWindow defaults to clean grid points-only view and updates summary."""
+    _get_qapp()
+    window = MainWindow()
+    try:
+        assert window._sampling_combo.currentText() == "grid"
+        assert window._count_spin.value() == 3600
+        assert window._show_points_cb.isChecked()
+        assert not window._show_edges_cb.isChecked()
+        assert not window._show_clusters_cb.isChecked()
+        assert not window._show_boundaries_cb.isChecked()
+
+        result = run_point_pipeline(PipelineConfig(point_count=50, seed=7))
+        window._on_pipeline_finished(result)
+        summary = window._summary_label.text()
+        assert "Points:" in summary
+        assert "Clusters:" in summary
+        assert "Shapes:" in summary
+
+        prompt_result = run_prompt_pipeline("bird", PipelineConfig(point_count=200))
+        window._on_pipeline_finished(prompt_result)
+        assert "Shapes: 5" in window._summary_label.text()
+    finally:
+        window._thread_pool.waitForDone(2000)
+        window.close()
+
+
+def test_engine_does_not_import_pyside6() -> None:
+    """Core engine package must remain strictly independent of PySide6."""
+    import engine  # noqa: F401
+
+    engine_modules = [
+        name for name in sys.modules if name == "engine" or name.startswith("engine.")
+    ]
+    assert len(engine_modules) > 0
+    for mod_name in engine_modules:
+        mod = sys.modules[mod_name]
+        if mod is not None and hasattr(mod, "__dict__"):
+            for val in mod.__dict__.values():
+                mod_of_val = getattr(val, "__module__", "")
+                assert not str(mod_of_val).startswith("PySide6")

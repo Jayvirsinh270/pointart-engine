@@ -1,0 +1,19 @@
+"""Orchestrated geometry processing pipeline for PointArt Engine."""
+
+from engine.pipeline.processor import (
+    PipelineConfig,
+    PipelineResult,
+    process_point_set,
+    run_point_pipeline,
+    run_prompt_pipeline,
+    run_sketch_pipeline,
+)
+
+__all__ = [
+    "PipelineConfig",
+    "PipelineResult",
+    "process_point_set",
+    "run_point_pipeline",
+    "run_prompt_pipeline",
+    "run_sketch_pipeline",
+]

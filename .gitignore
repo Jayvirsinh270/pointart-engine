@@ -1,0 +1,22 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Generated data & outputs
+*.png
+*.svg
+*.npz
+*.json
+!requirements*.json
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
