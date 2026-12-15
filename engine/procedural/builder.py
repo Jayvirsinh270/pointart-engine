@@ -14,6 +14,7 @@ from shapely import affinity
 from shapely.geometry import MultiPolygon, Polygon
 
 from engine.data.point_set import PointSet
+from engine.data.scene import Scene
 from engine.data.shape import Shape
 from engine.spatial.clustering import NOISE_LABEL, ClusterResult
 from engine.spatial.neighbors import NeighborGraph
@@ -28,6 +29,7 @@ class _PartSpec:
     fill: str
     stroke: str
     fill_opacity: float = 0.35
+    parent_name: str | None = None
 
 
 def _regular_star(cx: float, cy: float, outer_r: float, inner_r: float, points: int = 5) -> Polygon:
@@ -93,24 +95,28 @@ def _build_bird() -> list[_PartSpec]:
             polygon=Polygon([(6.2, 4.4), (8.2, 4.6), (7.4, 6.4), (5.8, 5.5)]),
             fill="#48bfe3",
             stroke="#1d3557",
+            parent_name="body",
         ),
         _PartSpec(
             name="tail",
             polygon=Polygon([(5.2, 4.3), (3.4, 5.3), (3.8, 4.0), (3.3, 3.2)]),
             fill="#5e60ce",
             stroke="#1d3557",
+            parent_name="body",
         ),
         _PartSpec(
             name="head",
             polygon=_ellipse(10.1, 5.3, 0.95, 0.9),
             fill="#4ea8de",
             stroke="#1d3557",
+            parent_name="body",
         ),
         _PartSpec(
             name="beak",
             polygon=Polygon([(10.95, 5.5), (12.3, 5.15), (10.95, 4.85)]),
             fill="#ffb703",
             stroke="#fb8500",
+            parent_name="head",
         ),
     ]
 
@@ -230,6 +236,52 @@ def _build_fish() -> list[_PartSpec]:
     ]
 
 
+def _build_human() -> list[_PartSpec]:
+    return [
+        _PartSpec(
+            name="torso",
+            polygon=Polygon([(7.1, 3.6), (8.9, 3.6), (9.1, 6.0), (6.9, 6.0)]),
+            fill="#457b9d",
+            stroke="#1d3557",
+        ),
+        _PartSpec(
+            name="head",
+            polygon=_ellipse(8.0, 6.95, 0.75, 0.8),
+            fill="#f4a261",
+            stroke="#8d5524",
+            parent_name="torso",
+        ),
+        _PartSpec(
+            name="arm_left",
+            polygon=Polygon([(6.9, 5.8), (5.6, 4.2), (6.1, 3.85), (7.1, 5.2)]),
+            fill="#e76f51",
+            stroke="#9d0208",
+            parent_name="torso",
+        ),
+        _PartSpec(
+            name="arm_right",
+            polygon=Polygon([(9.1, 5.8), (10.4, 4.2), (9.9, 3.85), (8.9, 5.2)]),
+            fill="#e76f51",
+            stroke="#9d0208",
+            parent_name="torso",
+        ),
+        _PartSpec(
+            name="leg_left",
+            polygon=Polygon([(7.2, 3.6), (7.85, 3.6), (7.65, 1.3), (7.0, 1.3)]),
+            fill="#2a9d8f",
+            stroke="#1d3557",
+            parent_name="torso",
+        ),
+        _PartSpec(
+            name="leg_right",
+            polygon=Polygon([(8.15, 3.6), (8.8, 3.6), (9.0, 1.3), (8.35, 1.3)]),
+            fill="#2a9d8f",
+            stroke="#1d3557",
+            parent_name="torso",
+        ),
+    ]
+
+
 OBJECT_BUILDERS: dict[str, Callable[[], list[_PartSpec]]] = {
     "house": _build_house,
     "bird": _build_bird,
@@ -238,6 +290,7 @@ OBJECT_BUILDERS: dict[str, Callable[[], list[_PartSpec]]] = {
     "boat": _build_boat,
     "star": _build_star,
     "fish": _build_fish,
+    "human": _build_human,
 }
 
 
@@ -295,6 +348,7 @@ def _layout_parts(object_names: list[str]) -> list[tuple[str, _PartSpec]]:
                         fill=part.fill,
                         stroke=part.stroke,
                         fill_opacity=part.fill_opacity,
+                        parent_name=f"{obj}_{part.parent_name}" if part.parent_name else None,
                     ),
                 )
             )
@@ -408,6 +462,9 @@ def build_object_on_point_set(
                     if u != v:
                         raw_edge_pairs.append((min(u, v), max(u, v)))
 
+        child_names = tuple(
+            p.name for _, p in laid_out_parts if p.parent_name == part.name
+        )
         ring_coords = np.asarray(part_poly.exterior.coords[:-1], dtype=np.float64)
         shapes.append(
             Shape(
@@ -418,6 +475,8 @@ def build_object_on_point_set(
                     points=ring_coords,
                     coordinate_system=base_points.coordinate_system,
                 ),
+                parent_id=part.parent_name,
+                child_ids=child_names,
                 style={
                     "fill": part.fill,
                     "fill_opacity": part.fill_opacity,
@@ -448,3 +507,24 @@ def build_object_on_point_set(
         metadata={"method": "dot_snapped_boundary", "k": neighbor_k},
     )
     return cluster_result, neighbor_graph, shapes
+
+
+def build_scene_from_prompt(
+    prompt: str,
+    base_points: PointSet,
+    *,
+    neighbor_k: int = 4,
+) -> Scene:
+    """Build a hierarchical ``Scene`` from a prompt mapped onto ``base_points``."""
+    clusters, _, shapes = build_object_on_point_set(
+        prompt,
+        base_points,
+        neighbor_k=neighbor_k,
+    )
+    return Scene(
+        shapes=tuple(shapes),
+        original_point_set=base_points,
+        derived_point_sets={"clustered": clusters.to_labeled_point_set()},
+        settings={"prompt": prompt, "neighbor_k": neighbor_k},
+        metadata={"method": "procedural_scene"},
+    )

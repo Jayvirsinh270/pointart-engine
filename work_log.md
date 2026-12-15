@@ -221,3 +221,37 @@
 
 ### Next
 - Phase 9 (Object-part structure): Formalize parent/child part hierarchy and independent part selection/editing/export (expanding on `engine/procedural/builder.py` and `Shape` hierarchy).
+
+---
+
+## 2026-12-15 — Phase 9: Object-Part Structure
+
+### Completed
+- Implemented immutable `Scene` data model in `engine/data/scene.py` (exported via `engine/data/__init__.py`) with parent/child hierarchy queries (`get_children`, `get_descendants`), non-destructive part selection/restyling/translation (`select_part`, `update_part_style`, `translate_part`), and independent part/scene SVG export (`export_part_svg`, `export_scene_svg`).
+- Added `"human"` procedural template (`torso`, `head`, `arm_left`, `arm_right`, `leg_left`, `leg_right`) and wired parent/child part links on `"bird"` and `"human"` in `engine/procedural/builder.py`, plus `build_scene_from_prompt`.
+- Added runnable demo `examples/object_parts_demo.py` and unit tests in `tests/test_scene_hierarchy.py`.
+
+### Tests
+- `.\.venv\Scripts\python.exe -m pytest -v` — **72 passed in 3.22s**.
+- Verified `examples/object_parts_demo.py` (`bird` and `human` hierarchy traversal, part editing, and independent part SVG export).
+
+### Next
+- Add root `README.md` + `LICENSE` (with Google Form commercial-inquiry link) for GitHub, or begin Phase 10 (3D extrusion research).
+
+---
+
+## 2026-12-15 — Phase 10: 3D Extrusion Research
+
+### Completed
+- Implemented 2D-to-3D extrusion and mesh validation in `engine/geometry/extrusion_3d.py` (exported via `engine/geometry/__init__.py`):
+  - `TriangleMesh` with `(V, 3)` finite vertices, `(F, 3)` bounded face indices, `is_watertight_manifold()` topology verification, and Wavefront `.obj` export (`save_obj`).
+  - `extrude_shape_to_mesh(shape, depth, z_offset)` using Shapely `constrained_delaunay_triangles` for front/back caps and welded side walls (supporting concave polygons and holes).
+- Added runnable Matplotlib 3D preview demo `examples/extrude_3d_demo.py` with authored per-part depths (`house`, `bird`, etc.).
+- Added unit tests in `tests/test_extrusion_3d.py`.
+
+### Tests
+- `.\.venv\Scripts\python.exe -m pytest -v` — **75 passed in 3.25s**.
+- Verified `examples/extrude_3d_demo.py --prompt house --no-show` and `--prompt bird --no-show` (all extruded part meshes reported `watertight=True`).
+
+### Next
+- Add root `README.md` + `LICENSE` (with Google Form commercial-inquiry link) and push Phases 9–10 to GitHub.
