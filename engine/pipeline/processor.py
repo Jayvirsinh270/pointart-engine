@@ -16,6 +16,7 @@ from engine.generation.sampling import (
 )
 from engine.geometry.boundaries import extract_cluster_boundaries
 from engine.geometry.smoothing import simplify_shape, smooth_shape_chaikin
+from engine.geometry.triangulation import PointMesh, image_to_point_mesh
 from engine.image.contours import sketch_to_contours
 from engine.procedural.builder import build_object_on_point_set
 from engine.spatial.clustering import ClusterResult, cluster_points_dbscan
@@ -39,6 +40,7 @@ class PipelineConfig:
     smooth_iterations: int = 1
     sketch_method: str = "otsu"
     sketch_min_area: float = 25.0
+    use_subject_priority: bool = True
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,7 @@ class PipelineResult:
     raw_shapes: list[Shape] = field(default_factory=list)
     cleaned_shapes: list[Shape] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    point_mesh: PointMesh | None = None
 
 
 def _clean_shapes(
@@ -203,4 +206,57 @@ def run_sketch_pipeline(
         raw_shapes=list(sketch_res.shapes),
         cleaned_shapes=cleaned_shapes,
         warnings=warnings,
+    )
+
+
+def run_image_mesh_pipeline(
+    image_path: str | Path,
+    config: PipelineConfig | None = None,
+) -> PipelineResult:
+    """Reconstruct a full-color 2D image as a detail-aware Delaunay PointMesh."""
+    cfg = config or PipelineConfig()
+    importance_map = None
+    if cfg.use_subject_priority:
+        from ai.importance import SubjectPriorityDetector
+        from engine.image.preprocessing import load_sketch_image
+
+        raw_rgb = load_sketch_image(image_path)
+        importance_map = SubjectPriorityDetector().predict(raw_rgb).priority_map
+
+    mesh = image_to_point_mesh(
+        image_path,
+        point_count=max(cfg.point_count, 500),
+        importance_map=importance_map,
+        seed=cfg.seed,
+    )
+    pts = mesh.point_set.points
+    tris = mesh.triangles
+    # Build unique undirected mesh edges from Delaunay triangles
+    raw_edges = np.vstack(
+        (tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]])
+    )
+    ordered = np.sort(raw_edges, axis=1)
+    unique_edges = np.unique(ordered, axis=0).astype(np.int64, copy=False)
+    deltas = pts[unique_edges[:, 1]] - pts[unique_edges[:, 0]]
+    edge_dists = np.hypot(deltas[:, 0], deltas[:, 1]).astype(np.float64)
+
+    neighbor_graph = NeighborGraph(
+        point_set=mesh.point_set,
+        edges=unique_edges,
+        distances=edge_dists,
+        metadata={"method": "delaunay_mesh_edges"},
+    )
+    cluster_result = ClusterResult(
+        point_set=mesh.point_set,
+        labels=np.zeros(len(mesh.point_set), dtype=np.int64),
+        metadata={"method": "point_mesh"},
+    )
+    return PipelineResult(
+        point_set=mesh.point_set,
+        neighbor_graph=neighbor_graph,
+        cluster_result=cluster_result,
+        raw_shapes=[],
+        cleaned_shapes=[],
+        warnings=[],
+        point_mesh=mesh,
     )

@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 from shapely.geometry import Polygon
 
 from engine.data.shape import Shape
+from engine.geometry.triangulation import PointMesh
 
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 
@@ -195,6 +196,76 @@ def export_shapes_to_svg(
                 if fill_opacity is not None:
                     attrib["fill-opacity"] = str(fill_opacity)
                 ET.SubElement(group_el, f"{{{SVG_NAMESPACE}}}path", attrib=attrib)
+
+    tree = ET.ElementTree(svg_root)
+    ET.indent(tree, space="  ")
+
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tree.write(target, encoding="utf-8", xml_declaration=True)
+    return target
+
+
+def export_point_mesh_to_svg(
+    mesh: PointMesh,
+    output_path: str | Path,
+    *,
+    precision: int = 2,
+    seam_stroke_width: float = 0.6,
+) -> Path:
+    """Export a colored Delaunay PointMesh to an editable SVG of triangle polygons.
+
+    Args:
+        mesh: Source ``PointMesh``.
+        output_path: Destination ``.svg`` file path.
+        precision: Coordinate decimal places.
+        seam_stroke_width: Thin matching-color stroke to prevent anti-aliasing gaps.
+
+    Returns:
+        The written SVG file ``Path``.
+    """
+    if not isinstance(mesh, PointMesh):
+        raise TypeError(f"Expected a PointMesh instance, got {type(mesh).__name__}.")
+    if mesh.triangle_count == 0:
+        raise ValueError("Cannot export PointMesh SVG: mesh has 0 triangles.")
+
+    width, height = mesh.image_size
+    ET.register_namespace("", SVG_NAMESPACE)
+    svg_root = ET.Element(
+        f"{{{SVG_NAMESPACE}}}svg",
+        attrib={
+            "version": "1.1",
+            "viewBox": f"0 0 {width} {height}",
+            "width": str(width),
+            "height": str(height),
+        },
+    )
+
+    mesh_group = ET.SubElement(
+        svg_root,
+        f"{{{SVG_NAMESPACE}}}g",
+        attrib={"id": "point_mesh_triangles"},
+    )
+    pts = mesh.point_set.points
+    for tri_idx, (i0, i1, i2) in enumerate(mesh.triangles):
+        r, g, b = (int(c) for c in mesh.face_colors[tri_idx])
+        hex_color = f"#{r:02x}{g:02x}{b:02x}"
+        coords_str = " ".join(
+            f"{float(pts[idx, 0]):.{precision}f},{float((height - 1.0) - pts[idx, 1]):.{precision}f}"
+            for idx in (int(i0), int(i1), int(i2))
+        )
+        ET.SubElement(
+            mesh_group,
+            f"{{{SVG_NAMESPACE}}}polygon",
+            attrib={
+                "id": f"tri_{tri_idx}",
+                "points": coords_str,
+                "fill": hex_color,
+                "stroke": hex_color,
+                "stroke-width": f"{seam_stroke_width:.2f}",
+                "stroke-linejoin": "round",
+            },
+        )
 
     tree = ET.ElementTree(svg_root)
     ET.indent(tree, space="  ")

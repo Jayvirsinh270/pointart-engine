@@ -10,7 +10,6 @@ from shapely import affinity
 
 from engine.data.point_set import PointSet
 from engine.data.shape import Shape
-from engine.export.svg_exporter import export_shapes_to_svg
 
 
 @dataclass(frozen=True)
@@ -185,6 +184,8 @@ class Scene:
         include_children: bool = True,
     ) -> Path:
         """Export a single part (and optionally its child parts) to SVG."""
+        from engine.export.svg_exporter import export_shapes_to_svg
+
         root_shape = self.get_shape(shape_id)
         part_shapes = [root_shape]
         if include_children:
@@ -193,4 +194,6 @@ class Scene:
 
     def export_scene_svg(self, output_path: str | Path) -> Path:
         """Export the entire Scene with preserved layers to SVG."""
+        from engine.export.svg_exporter import export_shapes_to_svg
+
         return export_shapes_to_svg(self.to_layer_dict(), output_path)

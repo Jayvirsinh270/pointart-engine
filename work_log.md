@@ -255,3 +255,35 @@
 
 ### Next
 - Add root `README.md` + `LICENSE` (with Google Form commercial-inquiry link) and push Phases 9–10 to GitHub.
+
+---
+
+## 2026-12-15 — Detail-Aware Image-to-PointMesh Reconstruction (Step 1)
+
+### Completed
+- Implemented `PointMesh`, `sample_detail_points_from_image`, and `image_to_point_mesh` in `engine/geometry/triangulation.py` (exported via `engine/geometry/__init__.py`):
+  - Multi-scale Sobel gradient detail probability map + uniform coverage + border anchors so complex images get dense points along edges/features while covering 100% of the image.
+  - `scipy.spatial.Delaunay` triangulation with multi-point triangle RGB color sampling and non-destructive `move_point(index, x, y)` support for interactive deformation.
+- Added `export_point_mesh_to_svg` in `engine/export/svg_exporter.py` (exported via `engine/export/__init__.py`).
+- Added runnable demo `examples/image_to_point_mesh_demo.py` and unit tests `tests/test_triangulation.py`.
+
+### Tests
+- `.\.venv\Scripts\python.exe -m pytest -v` — **80 passed in 3.65s**.
+- Verified `examples/image_to_point_mesh_demo.py --no-show` (`image=(640, 360) | points=3500 | triangles=6954`).
+
+### Next
+- Step 2: Wire "Import 2D Image -> PointMesh" and interactive drag-to-move point deformation into the PySide6 desktop app (`app/`).
+
+---
+
+## 2026-12-15 — Step 2: Edge-Aligned PointMesh + Desktop Integration & Draggable Points
+
+### Completed
+- Upgraded `sample_detail_points_from_image` in `engine/geometry/triangulation.py` to extract Canny contour vertices (`_extract_edge_anchor_points`) so bold outlines (trees, branches, path lines) stay sharp in the Delaunay mesh.
+- Added `run_image_mesh_pipeline` in `engine/pipeline/processor.py` (with `point_mesh` field on `PipelineResult`).
+- Integrated `PointMesh` rendering, **"Import 2D Image (Point Mesh)..."**, **"Point Mesh (Color)"** layer toggle, **"Drag Points to Edit"** interactive vertex dragging, and `PointMesh` SVG export into `app/canvas/canvas_items.py`, `app/canvas/canvas_view.py`, and `app/main_window.py`.
+- Added `tests/test_pipeline.py` and `tests/test_app_smoke.py` (**84 passed in 19.57s**).
+- Added pretrained `SubjectPriorityDetector` (`ai/importance.py`: OpenCV Haar face/eye cascades + CIELAB color saliency + optional PyTorch DeepLab boost), wired `importance_map` into `engine/geometry/triangulation.py` and `use_subject_priority` into `engine/pipeline/processor.py` + `app/main_window.py`, with tests in `tests/test_ai_importance.py` (**87 passed in 5.21s**).
+- Upgraded `engine/geometry/triangulation.py` for higher portrait/complex-image precision:
+  - Switched Sobel detail map and Canny edge extraction from grayscale to 3-channel **CIELAB** ($L^*, a^*, b^*$) so isoluminant color boundaries (lips, skin, eyes, clothing) are preserved.
+  - Added 7-point barycentric RGB + variance sampling and **variance-guided adaptive Delaunay refinement** (`refinement_passes=2`), inserting extra vertices inside high-error triangles.

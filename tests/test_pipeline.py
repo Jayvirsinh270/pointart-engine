@@ -10,6 +10,7 @@ from PIL import Image
 from engine.pipeline import (
     PipelineConfig,
     PipelineResult,
+    run_image_mesh_pipeline,
     run_point_pipeline,
     run_sketch_pipeline,
 )
@@ -61,3 +62,16 @@ def test_run_sketch_pipeline_end_to_end(tmp_path: Path) -> None:
     assert len(res.raw_shapes) == 2
     assert len(res.cleaned_shapes) == 2
     assert all(shape.is_valid for shape in res.cleaned_shapes)
+
+
+def test_run_image_mesh_pipeline_end_to_end(tmp_path: Path) -> None:
+    """Image mesh pipeline creates a full-color PointMesh and mesh edge graph."""
+    canvas = np.full((120, 180, 3), 240, dtype=np.uint8)
+    cv2.rectangle(canvas, (30, 30), (150, 90), (20, 120, 220), thickness=-1)
+    img_path = tmp_path / "color.png"
+    Image.fromarray(canvas).save(img_path)
+
+    res = run_image_mesh_pipeline(img_path, PipelineConfig(point_count=500, seed=42))
+    assert res.point_mesh is not None
+    assert res.point_mesh.triangle_count > 500
+    assert res.neighbor_graph.edge_count > 500

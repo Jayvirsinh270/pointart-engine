@@ -7,11 +7,20 @@ import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
 from PySide6.QtWidgets import QApplication, QGraphicsScene
 
 from app.canvas import build_canvas_layers
 from app.main_window import MainWindow
-from engine.pipeline import PipelineConfig, run_point_pipeline, run_prompt_pipeline
+from engine.pipeline import (
+    PipelineConfig,
+    run_image_mesh_pipeline,
+    run_point_pipeline,
+    run_prompt_pipeline,
+)
 
 
 def _get_qapp() -> QApplication:
@@ -67,6 +76,31 @@ def test_main_window_initializes_and_applies_pipeline_result() -> None:
         prompt_result = run_prompt_pipeline("bird", PipelineConfig(point_count=200))
         window._on_pipeline_finished(prompt_result)
         assert "Shapes: 5" in window._summary_label.text()
+    finally:
+        window._thread_pool.waitForDone(2000)
+        window.close()
+
+
+def test_main_window_point_mesh_and_drag_edit(tmp_path: Path) -> None:
+    """MainWindow renders PointMesh and updates vertex/triangles on drag."""
+    _get_qapp()
+    img = np.full((80, 120, 3), 210, dtype=np.uint8)
+    img[:, :60] = (200, 50, 50)
+    img_path = tmp_path / "mesh_input.png"
+    Image.fromarray(img).save(img_path)
+
+    window = MainWindow()
+    try:
+        mesh_res = run_image_mesh_pipeline(img_path, PipelineConfig(point_count=500, seed=1))
+        window._on_pipeline_finished(mesh_res)
+        assert "Mesh Triangles:" in window._summary_label.text()
+        assert window._layers is not None
+        assert len(window._layers.triangle_items) == mesh_res.point_mesh.triangle_count
+
+        orig_x = float(mesh_res.point_set.points[10, 0])
+        orig_y = float(mesh_res.point_set.points[10, 1])
+        window._on_point_dragged(10, orig_x + 4.0, orig_y + 2.0)
+        assert float(window._current_result.point_set.points[10, 0]) == orig_x + 4.0
     finally:
         window._thread_pool.waitForDone(2000)
         window.close()

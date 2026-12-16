@@ -32,11 +32,12 @@ from PySide6.QtWidgets import (
 
 from app.canvas import CanvasLayers, CanvasView, build_canvas_layers
 from engine.data import PointSet
-from engine.export import export_shapes_to_svg
+from engine.export import export_point_mesh_to_svg, export_shapes_to_svg
 from engine.pipeline import (
     PipelineConfig,
     PipelineResult,
     process_point_set,
+    run_image_mesh_pipeline,
     run_point_pipeline,
     run_prompt_pipeline,
     run_sketch_pipeline,
@@ -82,6 +83,7 @@ class MainWindow(QMainWindow):
 
         self._scene = QGraphicsScene(self)
         self._canvas = CanvasView(self._scene, self)
+        self._canvas.point_dragged.connect(self._on_point_dragged)
 
         self._build_ui()
         self._run_generated_points_pipeline()
@@ -145,7 +147,10 @@ class MainWindow(QMainWindow):
         self._run_btn = QPushButton("Generate & Run Pipeline")
         self._run_btn.clicked.connect(self._run_generated_points_pipeline)
 
-        self._import_sketch_btn = QPushButton("Import Sketch Image...")
+        self._import_mesh_btn = QPushButton("Import 2D Image (Point Mesh)...")
+        self._import_mesh_btn.clicked.connect(self._on_import_image_mesh)
+
+        self._import_sketch_btn = QPushButton("Import B&W Sketch...")
         self._import_sketch_btn.clicked.connect(self._on_import_sketch)
 
         self._load_points_btn = QPushButton("Load PointSet JSON...")
@@ -162,6 +167,7 @@ class MainWindow(QMainWindow):
 
         for btn in (
             self._run_btn,
+            self._import_mesh_btn,
             self._import_sketch_btn,
             self._load_points_btn,
             self._save_points_btn,
@@ -185,15 +191,26 @@ class MainWindow(QMainWindow):
         self._show_clusters_cb.setChecked(False)
         self._show_boundaries_cb = QCheckBox("Shape Boundaries")
         self._show_boundaries_cb.setChecked(False)
+        self._show_mesh_cb = QCheckBox("Point Mesh (Color)")
+        self._show_mesh_cb.setChecked(True)
+        self._drag_edit_cb = QCheckBox("Drag Points to Edit")
+        self._drag_edit_cb.setChecked(False)
+        self._drag_edit_cb.toggled.connect(self._canvas.set_edit_mode)
+
+        self._subject_priority_cb = QCheckBox("ML Face/Subject Priority")
+        self._subject_priority_cb.setChecked(True)
 
         for cb in (
             self._show_points_cb,
             self._show_edges_cb,
             self._show_clusters_cb,
             self._show_boundaries_cb,
+            self._show_mesh_cb,
         ):
             cb.toggled.connect(self._apply_layer_visibility)
             layout.addWidget(cb)
+        layout.addWidget(self._drag_edit_cb)
+        layout.addWidget(self._subject_priority_cb)
 
         return group
 
@@ -274,6 +291,7 @@ class MainWindow(QMainWindow):
             hull_ratio=self._ratio_spin.value(),
             simplify_tolerance=self._simplify_spin.value(),
             smooth_iterations=self._smooth_spin.value(),
+            use_subject_priority=self._subject_priority_cb.isChecked(),
         )
 
     def _set_busy(self, busy: bool, message: str) -> None:
@@ -281,6 +299,7 @@ class MainWindow(QMainWindow):
         for btn in (
             self._build_prompt_btn,
             self._run_btn,
+            self._import_mesh_btn,
             self._import_sketch_btn,
             self._load_points_btn,
             self._save_points_btn,
@@ -320,6 +339,26 @@ class MainWindow(QMainWindow):
         self._start_worker(
             lambda: run_point_pipeline(config),
             "Generating points and running pipeline...",
+        )
+
+    def _on_import_image_mesh(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import 2D Image as Point Mesh",
+            "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)",
+        )
+        if not file_path:
+            return
+        self._show_mesh_cb.setChecked(True)
+        self._show_points_cb.setChecked(True)
+        self._show_edges_cb.setChecked(False)
+        self._show_clusters_cb.setChecked(False)
+        self._show_boundaries_cb.setChecked(False)
+        config = self._read_config()
+        self._start_worker(
+            lambda: run_image_mesh_pipeline(Path(file_path), config),
+            f"Building Point Mesh from {Path(file_path).name}...",
         )
 
     def _on_import_sketch(self) -> None:
@@ -373,11 +412,16 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Saved PointSet to {file_path}")
 
     def _on_export_svg(self) -> None:
-        if self._current_result is None or not self._current_result.cleaned_shapes:
+        if self._current_result is None:
+            QMessageBox.information(self, "Export SVG", "No geometry available to export yet.")
+            return
+        has_mesh = self._current_result.point_mesh is not None
+        has_shapes = bool(self._current_result.cleaned_shapes)
+        if not has_mesh and not has_shapes:
             QMessageBox.information(
                 self,
                 "Export SVG",
-                "No valid shapes available to export yet.",
+                "No valid shapes or point mesh available to export yet.",
             )
             return
         file_path, _ = QFileDialog.getSaveFileName(
@@ -388,15 +432,44 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
-        export_shapes_to_svg(
-            {"shapes": self._current_result.cleaned_shapes},
-            file_path,
-        )
+        if self._current_result.point_mesh is not None:
+            export_point_mesh_to_svg(self._current_result.point_mesh, file_path)
+        else:
+            export_shapes_to_svg(
+                {"shapes": self._current_result.cleaned_shapes},
+                file_path,
+            )
         self.statusBar().showMessage(f"Exported SVG to {file_path}")
+
+    def _on_point_dragged(self, vertex_idx: int, new_x: float, new_y: float) -> None:
+        if self._current_result is None or self._layers is None:
+            return
+        mesh = self._current_result.point_mesh
+        if mesh is None:
+            return
+        updated_mesh = mesh.move_point(vertex_idx, new_x, new_y)
+        self._current_result = PipelineResult(
+            point_set=updated_mesh.point_set,
+            neighbor_graph=self._current_result.neighbor_graph,
+            cluster_result=self._current_result.cluster_result,
+            raw_shapes=self._current_result.raw_shapes,
+            cleaned_shapes=self._current_result.cleaned_shapes,
+            warnings=self._current_result.warnings,
+            point_mesh=updated_mesh,
+        )
+        self._canvas.set_editable_points(updated_mesh.point_set.points)
+        self._layers.update_mesh_vertex(
+            vertex_idx,
+            new_x,
+            new_y,
+            updated_mesh.point_set.points,
+            updated_mesh.triangles,
+        )
 
     def _on_pipeline_finished(self, result: PipelineResult) -> None:
         self._current_result = result
         self._layers = build_canvas_layers(self._scene, result)
+        self._canvas.set_editable_points(result.point_set.points)
         self._apply_layer_visibility()
         self._canvas.fit_contents()
 
@@ -407,6 +480,8 @@ class MainWindow(QMainWindow):
             f"(Noise: {result.cluster_result.noise_count})",
             f"Shapes: {len(result.cleaned_shapes)}",
         ]
+        if result.point_mesh is not None:
+            summary_lines.append(f"Mesh Triangles: {result.point_mesh.triangle_count}")
         if result.warnings:
             summary_lines.append("")
             summary_lines.append("Warnings:")
@@ -426,4 +501,5 @@ class MainWindow(QMainWindow):
             show_edges=self._show_edges_cb.isChecked(),
             show_clusters=self._show_clusters_cb.isChecked(),
             show_boundaries=self._show_boundaries_cb.isChecked(),
+            show_mesh=self._show_mesh_cb.isChecked(),
         )
