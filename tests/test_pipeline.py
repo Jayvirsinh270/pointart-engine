@@ -10,7 +10,9 @@ from PIL import Image
 from engine.pipeline import (
     PipelineConfig,
     PipelineResult,
+    run_combined_pipeline,
     run_image_mesh_pipeline,
+    run_outline_pipeline,
     run_point_pipeline,
     run_sketch_pipeline,
 )
@@ -75,3 +77,30 @@ def test_run_image_mesh_pipeline_end_to_end(tmp_path: Path) -> None:
     assert res.point_mesh is not None
     assert res.point_mesh.triangle_count > 500
     assert res.neighbor_graph.edge_count > 500
+
+
+def test_run_outline_pipeline_end_to_end(tmp_path: Path) -> None:
+    """Outline pipeline extracts editable dot-connected paths from a 2D image."""
+    canvas = np.full((180, 220, 3), 240, dtype=np.uint8)
+    cv2.circle(canvas, (110, 90), 45, (35, 35, 45), thickness=-1)
+    cv2.circle(canvas, (110, 95), 32, (240, 200, 175), thickness=-1)
+    img_path = tmp_path / "character.png"
+    Image.fromarray(canvas).save(img_path)
+
+    res = run_outline_pipeline(img_path, PipelineConfig(seed=42))
+    assert res.outline_doc is not None
+    assert len(res.outline_doc.paths) >= 2
+    assert len(res.point_set) == res.outline_doc.total_dots
+
+
+def test_run_combined_pipeline_end_to_end(tmp_path: Path) -> None:
+    """Combined pipeline produces both smooth Gouraud shading and Bezier outlines."""
+    canvas = np.full((140, 200, 3), 235, dtype=np.uint8)
+    cv2.rectangle(canvas, (40, 30), (160, 110), (35, 95, 195), thickness=-1)
+    img_path = tmp_path / "combined.png"
+    Image.fromarray(canvas).save(img_path)
+
+    res = run_combined_pipeline(img_path, PipelineConfig(point_count=500, seed=42))
+    assert res.point_mesh is not None
+    assert res.smooth_shading_image is not None
+    assert res.outline_doc is not None

@@ -12,6 +12,7 @@ from engine.export import export_point_mesh_to_svg
 from engine.geometry import (
     PointMesh,
     image_to_point_mesh,
+    rasterize_smooth_point_mesh,
     sample_detail_points_from_image,
 )
 
@@ -147,3 +148,35 @@ def test_adaptive_refinement_improves_detail_focus() -> None:
     left_pts = int(np.sum(pts[:, 0] < 110.0))
     right_pts = int(np.sum(pts[:, 0] >= 110.0))
     assert left_pts > right_pts * 1.5
+
+
+def test_point_mesh_warp_points_proportional_falloff() -> None:
+    """warp_points moves nearby points smoothly with cosine falloff and leaves far points untouched."""
+    img = np.full((100, 160, 3), 180, dtype=np.uint8)
+    mesh = image_to_point_mesh(img, point_count=200, seed=5)
+    orig_pts = mesh.point_set.points
+
+    warped, affected = mesh.warp_points(80.0, 50.0, dx=10.0, dy=-6.0, radius=30.0)
+    assert len(affected) > 1
+    dists = np.hypot(orig_pts[:, 0] - 80.0, orig_pts[:, 1] - 50.0)
+    outside = dists >= 30.0
+    assert np.allclose(warped.point_set.points[outside], orig_pts[outside])
+    assert not np.allclose(warped.point_set.points[affected], orig_pts[affected])
+    # Original mesh remains untouched
+    assert np.array_equal(mesh.point_set.points, orig_pts)
+
+
+def test_rasterize_smooth_point_mesh_produces_rgb_image() -> None:
+    """Smooth Gouraud rasterizer produces an RGB uint8 image from point_colors."""
+    img = np.zeros((90, 140, 3), dtype=np.uint8)
+    for x in range(140):
+        img[:, x, 0] = int(255 * x / 139.0)
+        img[:, x, 2] = int(255 * (1.0 - x / 139.0))
+    mesh = image_to_point_mesh(img, point_count=200, seed=42)
+    smooth = rasterize_smooth_point_mesh(mesh, max_render_dim=140)
+
+    assert smooth.shape == (90, 140, 3)
+    assert smooth.dtype == np.uint8
+    # Left should be blue-ish, right should be red-ish
+    assert float(np.mean(smooth[:, :20, 2])) > float(np.mean(smooth[:, :20, 0]))
+    assert float(np.mean(smooth[:, -20:, 0])) > float(np.mean(smooth[:, -20:, 2]))

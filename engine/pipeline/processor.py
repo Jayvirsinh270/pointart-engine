@@ -15,8 +15,13 @@ from engine.generation.sampling import (
     generate_uniform_points,
 )
 from engine.geometry.boundaries import extract_cluster_boundaries
+from engine.geometry.outlines import OutlineDocument, image_to_outlines
 from engine.geometry.smoothing import simplify_shape, smooth_shape_chaikin
-from engine.geometry.triangulation import PointMesh, image_to_point_mesh
+from engine.geometry.triangulation import (
+    PointMesh,
+    image_to_point_mesh,
+    rasterize_smooth_point_mesh,
+)
 from engine.image.contours import sketch_to_contours
 from engine.procedural.builder import build_object_on_point_set
 from engine.spatial.clustering import ClusterResult, cluster_points_dbscan
@@ -54,6 +59,8 @@ class PipelineResult:
     cleaned_shapes: list[Shape] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     point_mesh: PointMesh | None = None
+    outline_doc: OutlineDocument | None = None
+    smooth_shading_image: np.ndarray | None = None
 
 
 def _clean_shapes(
@@ -259,4 +266,143 @@ def run_image_mesh_pipeline(
         cleaned_shapes=[],
         warnings=[],
         point_mesh=mesh,
+    )
+
+
+def run_outline_pipeline(
+    image_path: str | Path,
+    config: PipelineConfig | None = None,
+) -> PipelineResult:
+    """Extract editable dot-connected vector outlines from a 2D image."""
+    cfg = config or PipelineConfig()
+    doc = image_to_outlines(
+        image_path,
+        seed=cfg.seed if cfg.seed is not None else 42,
+    )
+
+    if doc.paths:
+        merged_pts = np.vstack([p.point_set.points for p in doc.paths])
+        point_set = PointSet(
+            points=merged_pts,
+            metadata={"source": "vector_outlines", "path": str(image_path)},
+        )
+        edge_pairs: list[tuple[int, int]] = []
+        offset = 0
+        for outline in doc.paths:
+            n = len(outline.point_set)
+            for i in range(n - 1):
+                edge_pairs.append((offset + i, offset + i + 1))
+            if outline.closed and n >= 3:
+                edge_pairs.append((offset + n - 1, offset))
+            offset += n
+        edges = (
+            np.asarray(edge_pairs, dtype=np.int64)
+            if edge_pairs
+            else np.empty((0, 2), dtype=np.int64)
+        )
+        deltas = merged_pts[edges[:, 1]] - merged_pts[edges[:, 0]] if len(edges) else np.empty((0, 2))
+        dists = np.hypot(deltas[:, 0], deltas[:, 1]).astype(np.float64) if len(edges) else np.empty(0, dtype=np.float64)
+        labels = np.concatenate(
+            [np.full(len(p.point_set), idx, dtype=np.int64) for idx, p in enumerate(doc.paths)]
+        )
+    else:
+        point_set = PointSet(points=np.empty((0, 2), dtype=np.float64))
+        edges = np.empty((0, 2), dtype=np.int64)
+        dists = np.empty(0, dtype=np.float64)
+        labels = np.empty(0, dtype=np.int64)
+
+    return PipelineResult(
+        point_set=point_set,
+        neighbor_graph=NeighborGraph(
+            point_set=point_set,
+            edges=edges,
+            distances=dists,
+            metadata={"method": "outline_segments"},
+        ),
+        cluster_result=ClusterResult(
+            point_set=point_set,
+            labels=labels,
+            metadata={"method": "outline_paths"},
+        ),
+        raw_shapes=[],
+        cleaned_shapes=[],
+        warnings=[],
+        outline_doc=doc,
+    )
+
+
+def run_combined_pipeline(
+    image_path: str | Path,
+    config: PipelineConfig | None = None,
+) -> PipelineResult:
+    """Combine #1 Smooth Point-Color Shading + #2 Sharp Bezier Vector Outlines."""
+    cfg = config or PipelineConfig()
+    importance_map = None
+    if cfg.use_subject_priority:
+        from ai.importance import SubjectPriorityDetector
+        from engine.image.preprocessing import load_sketch_image
+
+        raw_rgb = load_sketch_image(image_path)
+        importance_map = SubjectPriorityDetector().predict(raw_rgb).priority_map
+
+    mesh = image_to_point_mesh(
+        image_path,
+        point_count=max(cfg.point_count, 500),
+        importance_map=importance_map,
+        seed=cfg.seed,
+    )
+    smooth_rgb = rasterize_smooth_point_mesh(mesh, max_render_dim=720)
+
+    # Extract crisp Bezier detail outlines (without opaque fills so smooth shading shines through)
+    raw_doc = image_to_outlines(
+        image_path,
+        num_regions=8,
+        detail_tolerance=0.9,
+        dot_spacing=10.0,
+        min_region_area=40.0,
+        include_detail_strokes=True,
+        max_dimension=mesh.image_size[0] if mesh.image_size[0] >= mesh.image_size[1] else mesh.image_size[1],
+        seed=cfg.seed if cfg.seed is not None else 42,
+    )
+    detail_only_paths = tuple(
+        p for p in raw_doc.paths if p.layer == "details"
+    )
+    outline_doc = OutlineDocument(
+        paths=detail_only_paths,
+        image_size=mesh.image_size,
+        metadata={**raw_doc.metadata, "mode": "combined_smooth_plus_outlines"},
+    )
+
+    if outline_doc.paths:
+        outline_pts = np.vstack([p.point_set.points for p in outline_doc.paths])
+        point_set = PointSet(
+            points=outline_pts,
+            metadata={"source": "combined_smooth_outlines", "path": str(image_path)},
+        )
+        labels = np.concatenate(
+            [np.full(len(p.point_set), idx, dtype=np.int64) for idx, p in enumerate(outline_doc.paths)]
+        )
+    else:
+        point_set = mesh.point_set
+        labels = np.zeros(len(point_set), dtype=np.int64)
+
+    return PipelineResult(
+        point_set=point_set,
+        neighbor_graph=NeighborGraph(
+            point_set=point_set,
+            edges=np.empty((0, 2), dtype=np.int64),
+            distances=np.empty(0, dtype=np.float64),
+            metadata={"method": "combined"},
+        ),
+        cluster_result=ClusterResult(
+            point_set=point_set,
+            labels=labels,
+            metadata={"method": "combined"},
+        ),
+        raw_shapes=[],
+        cleaned_shapes=[],
+        warnings=[],
+        point_mesh=mesh,
+        outline_doc=outline_doc,
+        smooth_shading_image=smooth_rgb,
     )

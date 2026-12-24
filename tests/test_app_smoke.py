@@ -18,6 +18,7 @@ from app.main_window import MainWindow
 from engine.pipeline import (
     PipelineConfig,
     run_image_mesh_pipeline,
+    run_outline_pipeline,
     run_point_pipeline,
     run_prompt_pipeline,
 )
@@ -97,10 +98,66 @@ def test_main_window_point_mesh_and_drag_edit(tmp_path: Path) -> None:
         assert window._layers is not None
         assert len(window._layers.triangle_items) == mesh_res.point_mesh.triangle_count
 
-        orig_x = float(mesh_res.point_set.points[10, 0])
-        orig_y = float(mesh_res.point_set.points[10, 1])
-        window._on_point_dragged(10, orig_x + 4.0, orig_y + 2.0)
-        assert float(window._current_result.point_set.points[10, 0]) == orig_x + 4.0
+        orig_pts = mesh_res.point_set.points.copy()
+        cx, cy = float(orig_pts[10, 0]), float(orig_pts[10, 1])
+
+        window._on_drag_started()
+        window._warp_radius_spin.setValue(30.0)
+        window._on_warp_dragged(cx, cy, 5.0, 3.0)
+        assert not np.allclose(window._current_result.point_set.points, orig_pts)
+
+        window._on_undo_edit()
+        assert np.allclose(window._current_result.point_set.points, orig_pts)
+
+        window._on_drag_started()
+        window._on_warp_dragged(cx, cy, -4.0, 2.0)
+        window._on_reset_edits()
+        assert np.allclose(window._current_result.point_set.points, orig_pts)
+    finally:
+        window._thread_pool.waitForDone(2000)
+        window.close()
+
+
+def test_main_window_outline_doc_warp_and_undo(tmp_path: Path) -> None:
+    """MainWindow renders OutlineDocument and supports warp + Undo + Reset."""
+    _get_qapp()
+    img = np.full((140, 180, 3), 240, dtype=np.uint8)
+    img[30:110, 50:130] = (45, 30, 25)
+    img_path = tmp_path / "char.png"
+    Image.fromarray(img).save(img_path)
+
+    window = MainWindow()
+    try:
+        out_res = run_outline_pipeline(img_path, PipelineConfig(seed=1))
+        window._on_pipeline_finished(out_res)
+        assert "Outline Paths:" in window._summary_label.text()
+        assert window._layers is not None
+        assert len(window._layers.outline_items) == len(out_res.outline_doc.paths)
+
+        orig_pts = out_res.point_set.points.copy()
+        cx, cy = float(orig_pts[0, 0]), float(orig_pts[0, 1])
+
+        window._on_drag_started(cx, cy)
+        window._warp_radius_spin.setValue(25.0)
+        window._on_warp_dragged(cx, cy, 6.0, -4.0)
+        assert not np.allclose(window._current_result.point_set.points, orig_pts)
+
+        window._on_undo_edit()
+        assert np.allclose(window._current_result.point_set.points, orig_pts)
+
+        window._on_redo_edit()
+        assert not np.allclose(window._current_result.point_set.points, orig_pts)
+
+        window._on_undo_edit()
+        assert np.allclose(window._current_result.point_set.points, orig_pts)
+
+        prev_dots = len(window._current_result.point_set)
+        window._on_dot_add(float(orig_pts[0, 0]) + 1.0, float(orig_pts[0, 1]) + 1.0)
+        assert len(window._current_result.point_set) >= prev_dots
+
+        prev_path_count = len(window._current_result.outline_doc.paths)
+        window._on_stroke_drawn([(10.0, 10.0), (20.0, 25.0), (35.0, 30.0)])
+        assert len(window._current_result.outline_doc.paths) == prev_path_count + 1
     finally:
         window._thread_pool.waitForDone(2000)
         window.close()

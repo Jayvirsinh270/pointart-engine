@@ -284,6 +284,28 @@
 - Integrated `PointMesh` rendering, **"Import 2D Image (Point Mesh)..."**, **"Point Mesh (Color)"** layer toggle, **"Drag Points to Edit"** interactive vertex dragging, and `PointMesh` SVG export into `app/canvas/canvas_items.py`, `app/canvas/canvas_view.py`, and `app/main_window.py`.
 - Added `tests/test_pipeline.py` and `tests/test_app_smoke.py` (**84 passed in 19.57s**).
 - Added pretrained `SubjectPriorityDetector` (`ai/importance.py`: OpenCV Haar face/eye cascades + CIELAB color saliency + optional PyTorch DeepLab boost), wired `importance_map` into `engine/geometry/triangulation.py` and `use_subject_priority` into `engine/pipeline/processor.py` + `app/main_window.py`, with tests in `tests/test_ai_importance.py` (**87 passed in 5.21s**).
+- Added proportional warp, Undo, and Reset tests (**88 passed in 8.60s**).
+- Step 1 (Vector Outline Dots): Implemented `OutlinePath`, `OutlineDocument`, and `image_to_outlines` in `engine/geometry/outlines.py`, plus `export_outlines_to_svg` in `engine/export/svg_exporter.py`, `examples/image_to_outlines_demo.py`, and `tests/test_outlines.py` (**92 passed in 7.88s**).
+- Step 2 (High-Detail Outlines + Desktop Integration):
+  - Upgraded `image_to_outlines` (`max_dimension=1024`, `num_regions=16`, `detail_tolerance=1.2`, `dot_spacing=10.0`) with adaptive dark-line + Canny extraction for fine hair strands, eyes, and small details.
+  - Added `run_outline_pipeline` in `engine/pipeline/processor.py` and wired **`Import 2D Image (Vector Outlines)...`**, outline dot-warping, Undo/Reset, and `export_outlines_to_svg` into `app/` (**94 passed in 4.91s**).
+- Fix 1 & Fix 2 (Detail + Easy Editing):
+  - Upgraded `image_to_outlines` (`num_regions=24`, DoG + multi-channel LAB Canny fine lines, `max_dimension=1200`, `detail_tolerance=0.75`, `dot_spacing=8.0`).
+  - Added path-locked outline editing (`target_path_index` in `OutlineDocument.warp_points`), **Edit Tool** selector (`Pan / View`, `Move Outline Dots`, `Draw New Hair / Detail`), right-click pan while editing, and `add_path` stroke drawing with Undo.
+- CPU & UI Performance Optimization:
+  - Replaced full-resolution 3-attempt `cv2.kmeans` with 256px proxy K-Means + chunked vectorized assignment, capped OpenCV threads to 2 during quantization, and tuned defaults (`max_dimension=900`, `num_regions=20`, `dot_spacing=10.0`).
+  - Enabled `MinimalViewportUpdate` and `DontAdjustForAntialiasing` on `CanvasView`.
+- Combination A (Smooth Point-Color Shading + Bezier Vector Outlines):
+  - Added `rasterize_smooth_point_mesh` (Gouraud barycentric interpolation via `LinearNDInterpolator`) in `engine/geometry/triangulation.py`.
+  - Added `catmull_rom_to_bezier` in `engine/geometry/outlines.py` and smooth `cubicTo` rendering in `app/canvas/canvas_items.py`.
+  - Added `run_combined_pipeline` in `engine/pipeline/processor.py` and **`Import 2D Image (Smooth + Bezier Outlines)...`** in `app/main_window.py` (**97 passed in 13.90s**).
+- PointMesh & Priority CPU Optimization:
+  - Updated `SubjectPriorityDetector.predict` in `ai/importance.py` to run saliency and Haar cascades on a `320px` proxy with `cv2.setNumThreads(2)`.
+  - Batched `edges_group` into a single `QGraphicsPathItem` and skipped duplicate cluster dots for `PointMesh` in `app/canvas/canvas_items.py`.
+- Added root `README.md` for GitHub covering product value, features, Python 3.13 setup, architecture, tests, and non-commercial licensing with a Google Form placeholder.
+- Upgraded editing ergonomics & efficiency:
+  - Added `insert_point` / `remove_point` (`OutlinePath`) and `insert_point_near` / `remove_point_near` (`OutlineDocument`) in `engine/geometry/outlines.py`.
+  - Added hover dot highlight ring, `Ctrl + Mouse Wheel` live brush-radius resizing, `4: Add / Delete Dot` tool, **Redo (`Ctrl+Y` / `Ctrl+Shift+Z`)**, and `1`–`4` tool shortcuts in `app/canvas/canvas_view.py` and `app/main_window.py`.
 - Upgraded `engine/geometry/triangulation.py` for higher portrait/complex-image precision:
   - Switched Sobel detail map and Canny edge extraction from grayscale to 3-channel **CIELAB** ($L^*, a^*, b^*$) so isoluminant color boundaries (lips, skin, eyes, clothing) are preserved.
   - Added 7-point barycentric RGB + variance sampling and **variance-guided adaptive Delaunay refinement** (`refinement_passes=2`), inserting extra vertices inside high-error triangles.

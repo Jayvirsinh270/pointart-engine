@@ -6,16 +6,18 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QImage, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QGraphicsEllipseItem,
     QGraphicsItemGroup,
     QGraphicsLineItem,
     QGraphicsPathItem,
+    QGraphicsPixmapItem,
     QGraphicsPolygonItem,
     QGraphicsScene,
 )
 
+from engine.geometry.outlines import OutlineDocument, OutlinePath, catmull_rom_to_bezier
 from engine.pipeline.processor import PipelineResult
 from engine.spatial.clustering import NOISE_LABEL
 
@@ -44,6 +46,8 @@ class CanvasLayers:
     point_items: list[QGraphicsEllipseItem] = field(default_factory=list)
     triangle_items: list[QGraphicsPolygonItem] = field(default_factory=list)
     vert_to_triangles: dict[int, list[int]] = field(default_factory=dict)
+    outline_items: list[QGraphicsPathItem] = field(default_factory=list)
+    outline_offsets: list[tuple[int, int]] = field(default_factory=list)
     point_radius: float = 0.03
 
     def set_visibility(
@@ -72,15 +76,26 @@ class CanvasLayers:
         triangles: np.ndarray,
     ) -> None:
         """Update the moved dot and its connected triangle polygons in O(degree) time."""
-        if 0 <= vertex_idx < len(self.point_items):
-            r = self.point_radius
-            self.point_items[vertex_idx].setRect(
-                new_x - r,
-                -new_y - r,
-                r * 2.0,
-                r * 2.0,
-            )
-        for tri_idx in self.vert_to_triangles.get(vertex_idx, ()):
+        self.update_mesh_vertices(np.array([vertex_idx], dtype=np.int64), points, triangles)
+
+    def update_mesh_vertices(
+        self,
+        vertex_indices: np.ndarray,
+        points: np.ndarray,
+        triangles: np.ndarray,
+    ) -> None:
+        """Batch-update moved dots and all connected triangle polygons without duplicates."""
+        r = self.point_radius
+        touched_triangles: set[int] = set()
+        for raw_idx in vertex_indices:
+            idx = int(raw_idx)
+            if 0 <= idx < len(self.point_items):
+                px = float(points[idx, 0])
+                py = -float(points[idx, 1])
+                self.point_items[idx].setRect(px - r, py - r, r * 2.0, r * 2.0)
+            touched_triangles.update(self.vert_to_triangles.get(idx, ()))
+
+        for tri_idx in touched_triangles:
             i0, i1, i2 = (int(v) for v in triangles[tri_idx])
             qpoly = QPolygonF(
                 [
@@ -90,6 +105,52 @@ class CanvasLayers:
                 ]
             )
             self.triangle_items[tri_idx].setPolygon(qpoly)
+
+    def update_outline_paths(
+        self,
+        affected_indices: list[int],
+        outline_doc: OutlineDocument,
+    ) -> None:
+        """Batch-update moved outline dots and their QPainterPath curves."""
+        r = self.point_radius
+        for p_idx in affected_indices:
+            if not (0 <= p_idx < len(outline_doc.paths)):
+                continue
+            outline = outline_doc.paths[p_idx]
+            pts = outline.point_set.points
+            start_offset, _ = self.outline_offsets[p_idx]
+            for local_i, (x, y) in enumerate(pts):
+                item_idx = start_offset + local_i
+                if 0 <= item_idx < len(self.point_items):
+                    self.point_items[item_idx].setRect(
+                        float(x) - r,
+                        -float(y) - r,
+                        r * 2.0,
+                        r * 2.0,
+                    )
+            if 0 <= p_idx < len(self.outline_items):
+                self.outline_items[p_idx].setPath(_outline_to_qpainter_path(outline))
+
+
+def _outline_to_qpainter_path(outline: OutlinePath) -> QPainterPath:
+    """Convert an OutlinePath (cartesian_2d +Y up) into a smooth cubic Bezier QPainterPath."""
+    path = QPainterPath()
+    pts = outline.point_set.points
+    if len(pts) == 0:
+        return path
+    path.moveTo(float(pts[0, 0]), -float(pts[0, 1]))
+    if len(pts) >= 3:
+        for (c1x, c1y), (c2x, c2y), (ex, ey) in catmull_rom_to_bezier(
+            pts,
+            closed=outline.closed,
+        ):
+            path.cubicTo(c1x, -c1y, c2x, -c2y, ex, -ey)
+    else:
+        for x, y in pts[1:]:
+            path.lineTo(float(x), -float(y))
+    if outline.closed:
+        path.closeSubpath()
+    return path
 
 
 def _compute_point_radius(result: PipelineResult) -> float:
@@ -128,10 +189,27 @@ def build_canvas_layers(
     pts = result.point_set.points
     radius = _compute_point_radius(result)
 
-    # 0. Colored Delaunay PointMesh layer (if present)
+    # 0. Colored PointMesh / Smooth Gouraud Shading layer (if present)
     triangle_items: list[QGraphicsPolygonItem] = []
     vert_to_triangles: dict[int, list[int]] = {}
-    if result.point_mesh is not None:
+    if result.smooth_shading_image is not None and result.point_mesh is not None:
+        rgb = np.ascontiguousarray(result.smooth_shading_image)
+        h_out, w_out = rgb.shape[:2]
+        qimg = QImage(
+            rgb.data,
+            w_out,
+            h_out,
+            w_out * 3,
+            QImage.Format.Format_RGB888,
+        ).copy()
+        pixmap = QPixmap.fromImage(qimg)
+        w_src, h_src = result.point_mesh.image_size
+        pix_item = QGraphicsPixmapItem(pixmap)
+        pix_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        pix_item.setScale(w_src / float(w_out))
+        pix_item.setPos(0.0, -float(h_src - 1))
+        mesh_group.addToGroup(pix_item)
+    elif result.point_mesh is not None:
         mesh = result.point_mesh
         m_pts = mesh.point_set.points
         for tri_idx, (i0, i1, i2) in enumerate(mesh.triangles):
@@ -156,17 +234,18 @@ def build_canvas_layers(
             for v_idx in (a, b, c):
                 vert_to_triangles.setdefault(v_idx, []).append(tri_idx)
 
-    # 1. Neighbor edges layer
+    # 1. Neighbor edges layer (batched into a single QPainterPath for fast UI rendering)
     if result.neighbor_graph.edge_count > 0 and len(pts) > 0:
         edge_pen = QPen(QColor("#8892a0"), 0.0)
         edge_pen.setCosmetic(True)
         edge_pen.setWidthF(1.0)
+        edge_path = QPainterPath()
         for idx_a, idx_b in result.neighbor_graph.edges:
-            x1, y1 = float(pts[idx_a, 0]), -float(pts[idx_a, 1])
-            x2, y2 = float(pts[idx_b, 0]), -float(pts[idx_b, 1])
-            line_item = QGraphicsLineItem(x1, y1, x2, y2)
-            line_item.setPen(edge_pen)
-            edges_group.addToGroup(line_item)
+            edge_path.moveTo(float(pts[idx_a, 0]), -float(pts[idx_a, 1]))
+            edge_path.lineTo(float(pts[idx_b, 0]), -float(pts[idx_b, 1]))
+        edge_item = QGraphicsPathItem(edge_path)
+        edge_item.setPen(edge_pen)
+        edges_group.addToGroup(edge_item)
 
     # 2. Raw points layer
     point_pen = QPen(Qt.PenStyle.NoPen)
@@ -184,24 +263,54 @@ def build_canvas_layers(
         points_group.addToGroup(dot)
         point_items.append(dot)
 
-    # 3. Clusters + noise layer
-    labels = result.cluster_result.labels
-    noise_brush = QBrush(QColor("#999999"))
-    for idx, (x, y) in enumerate(pts):
-        label = int(labels[idx]) if idx < len(labels) else NOISE_LABEL
-        if label == NOISE_LABEL:
-            brush = noise_brush
-            r = radius * 0.75
-        else:
-            color = QColor(CLUSTER_PALETTE[label % len(CLUSTER_PALETTE)])
-            brush = QBrush(color)
-            r = radius * 1.1
-        dot = QGraphicsEllipseItem(float(x) - r, -float(y) - r, r * 2.0, r * 2.0)
-        dot.setPen(point_pen)
-        dot.setBrush(brush)
-        clusters_group.addToGroup(dot)
+    # 3. Clusters + noise layer (skip duplicating thousands of dots when PointMesh/Smooth has 1 cluster)
+    if result.point_mesh is None:
+        labels = result.cluster_result.labels
+        noise_brush = QBrush(QColor("#999999"))
+        for idx, (x, y) in enumerate(pts):
+            label = int(labels[idx]) if idx < len(labels) else NOISE_LABEL
+            if label == NOISE_LABEL:
+                brush = noise_brush
+                r = radius * 0.75
+            else:
+                color = QColor(CLUSTER_PALETTE[label % len(CLUSTER_PALETTE)])
+                brush = QBrush(color)
+                r = radius * 1.1
+            dot = QGraphicsEllipseItem(float(x) - r, -float(y) - r, r * 2.0, r * 2.0)
+            dot.setPen(point_pen)
+            dot.setBrush(brush)
+            clusters_group.addToGroup(dot)
 
-    # 4. Extracted boundaries layer
+    # 4. Extracted boundaries & vector outlines layer
+    outline_items: list[QGraphicsPathItem] = []
+    outline_offsets: list[tuple[int, int]] = []
+    if result.outline_doc is not None:
+        offset = 0
+        for outline in result.outline_doc.paths:
+            sr, sg, sb = outline.stroke_color
+            stroke_pen = QPen(QColor(sr, sg, sb))
+            stroke_pen.setCosmetic(True)
+            stroke_pen.setWidthF(0.6 if outline.layer == "regions" else 1.5)
+
+            if outline.fill_color is not None and outline.closed:
+                fr, fg, fb = outline.fill_color
+                fill_color = QColor(fr, fg, fb)
+                fill_color.setAlpha(235)
+                fill_brush = QBrush(fill_color)
+            else:
+                fill_brush = QBrush(Qt.BrushStyle.NoBrush)
+
+            qpath = _outline_to_qpainter_path(outline)
+            path_item = QGraphicsPathItem(qpath)
+            path_item.setPen(stroke_pen)
+            path_item.setBrush(fill_brush)
+            boundaries_group.addToGroup(path_item)
+            outline_items.append(path_item)
+
+            count = len(outline.point_set)
+            outline_offsets.append((offset, offset + count))
+            offset += count
+
     for idx, shape in enumerate(result.cleaned_shapes):
         default_color = QColor(CLUSTER_PALETTE[idx % len(CLUSTER_PALETTE)])
         stroke_hex = shape.style.get("stroke")
@@ -254,5 +363,7 @@ def build_canvas_layers(
         point_items=point_items,
         triangle_items=triangle_items,
         vert_to_triangles=vert_to_triangles,
+        outline_items=outline_items,
+        outline_offsets=outline_offsets,
         point_radius=radius,
     )

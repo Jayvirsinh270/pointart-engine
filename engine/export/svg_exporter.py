@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 from shapely.geometry import Polygon
 
 from engine.data.shape import Shape
+from engine.geometry.outlines import OutlineDocument
 from engine.geometry.triangulation import PointMesh
 
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
@@ -264,6 +265,84 @@ def export_point_mesh_to_svg(
                 "stroke": hex_color,
                 "stroke-width": f"{seam_stroke_width:.2f}",
                 "stroke-linejoin": "round",
+            },
+        )
+
+    tree = ET.ElementTree(svg_root)
+    ET.indent(tree, space="  ")
+
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tree.write(target, encoding="utf-8", xml_declaration=True)
+    return target
+
+
+def export_outlines_to_svg(
+    document: OutlineDocument,
+    output_path: str | Path,
+    *,
+    precision: int = 2,
+    stroke_width: float = 1.6,
+) -> Path:
+    """Export an OutlineDocument of dot-connected paths into layered SVG."""
+    if not isinstance(document, OutlineDocument):
+        raise TypeError(
+            f"Expected an OutlineDocument instance, got {type(document).__name__}."
+        )
+    if not document.paths:
+        raise ValueError("Cannot export OutlineDocument SVG: no outline paths exist.")
+
+    width, height = document.image_size
+    ET.register_namespace("", SVG_NAMESPACE)
+    svg_root = ET.Element(
+        f"{{{SVG_NAMESPACE}}}svg",
+        attrib={
+            "version": "1.1",
+            "viewBox": f"0 0 {width} {height}",
+            "width": str(width),
+            "height": str(height),
+        },
+    )
+
+    layer_groups: dict[str, ET.Element] = {}
+    for outline in document.paths:
+        group = layer_groups.get(outline.layer)
+        if group is None:
+            group = ET.SubElement(
+                svg_root,
+                f"{{{SVG_NAMESPACE}}}g",
+                attrib={"id": outline.layer},
+            )
+            layer_groups[outline.layer] = group
+
+        pts = outline.point_set.points
+        parts = []
+        for idx, (x, y) in enumerate(pts):
+            cmd = "M" if idx == 0 else "L"
+            svg_x = float(x)
+            svg_y = float((height - 1.0) - y)
+            parts.append(f"{cmd} {svg_x:.{precision}f} {svg_y:.{precision}f}")
+        if outline.closed:
+            parts.append("Z")
+
+        sr, sg, sb = outline.stroke_color
+        if outline.fill_color is not None and outline.closed:
+            fr, fg, fb = outline.fill_color
+            fill_str = f"#{fr:02x}{fg:02x}{fb:02x}"
+        else:
+            fill_str = "none"
+
+        ET.SubElement(
+            group,
+            f"{{{SVG_NAMESPACE}}}path",
+            attrib={
+                "id": outline.path_id,
+                "d": " ".join(parts),
+                "fill": fill_str,
+                "stroke": f"#{sr:02x}{sg:02x}{sb:02x}",
+                "stroke-width": f"{stroke_width:.2f}",
+                "stroke-linejoin": "round",
+                "stroke-linecap": "round",
             },
         )
 

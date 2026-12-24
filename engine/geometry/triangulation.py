@@ -10,6 +10,7 @@ from typing import Any
 import cv2
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import Delaunay
 
 from engine.data.point_set import DEFAULT_COORDINATE_SYSTEM, PointSet
@@ -112,6 +113,102 @@ class PointMesh:
             image_size=self.image_size,
             metadata=self.metadata,
         )
+
+    def warp_points(
+        self,
+        center_x: float,
+        center_y: float,
+        dx: float,
+        dy: float,
+        *,
+        radius: float = 75.0,
+    ) -> tuple[PointMesh, NDArray[np.int64]]:
+        """Smoothly deform all points within ``radius`` using a cosine falloff.
+
+        When ``radius <= 0``, moves only the single nearest point to ``(center_x, center_y)``.
+        Returns the updated ``PointMesh`` and the 1D array of affected vertex indices.
+        """
+        if not all(math.isfinite(v) for v in (center_x, center_y, dx, dy, radius)):
+            raise ValueError("center_x, center_y, dx, dy, and radius must be finite.")
+        if len(self.point_set) == 0:
+            return self, np.empty(0, dtype=np.int64)
+
+        pts = self.point_set.points
+        new_coords = pts.copy()
+        dists = np.hypot(pts[:, 0] - float(center_x), pts[:, 1] - float(center_y))
+
+        if radius <= 0.0:
+            nearest = int(np.argmin(dists))
+            new_coords[nearest, 0] += float(dx)
+            new_coords[nearest, 1] += float(dy)
+            affected = np.array([nearest], dtype=np.int64)
+        else:
+            mask = dists < float(radius)
+            if not np.any(mask):
+                nearest = int(np.argmin(dists))
+                new_coords[nearest, 0] += float(dx)
+                new_coords[nearest, 1] += float(dy)
+                affected = np.array([nearest], dtype=np.int64)
+            else:
+                # Smooth cosine falloff: 1.0 at center -> 0.0 at radius boundary
+                weights = 0.5 * (1.0 + np.cos(np.pi * (dists[mask] / float(radius))))
+                new_coords[mask, 0] += float(dx) * weights
+                new_coords[mask, 1] += float(dy) * weights
+                affected = np.flatnonzero(mask).astype(np.int64)
+
+        updated_ps = PointSet(
+            points=new_coords,
+            point_ids=self.point_set.point_ids,
+            coordinate_system=self.point_set.coordinate_system,
+            attributes=self.point_set.attributes,
+            metadata=self.point_set.metadata,
+        )
+        updated_mesh = PointMesh(
+            point_set=updated_ps,
+            triangles=self.triangles,
+            face_colors=self.face_colors,
+            point_colors=self.point_colors,
+            image_size=self.image_size,
+            metadata=self.metadata,
+        )
+        return updated_mesh, affected
+
+
+def rasterize_smooth_point_mesh(
+    mesh: PointMesh,
+    *,
+    max_render_dim: int = 640,
+) -> NDArray[np.uint8]:
+    """Render smooth Gouraud (barycentric) per-vertex RGB interpolation for a PointMesh.
+
+    Computes colors purely from ``mesh.point_set.points`` and ``mesh.point_colors``
+    without accessing any source raster image, eliminating flat triangle facets.
+    """
+    if not isinstance(mesh, PointMesh):
+        raise TypeError(f"Expected a PointMesh instance, got {type(mesh).__name__}.")
+    if len(mesh.point_set) < 3:
+        raise ValueError("PointMesh requires at least 3 points for smooth interpolation.")
+
+    width, height = mesh.image_size
+    longest = max(width, height)
+    if longest > max_render_dim:
+        scale = max_render_dim / float(longest)
+        out_w = max(2, int(round(width * scale)))
+        out_h = max(2, int(round(height * scale)))
+    else:
+        out_w, out_h = width, height
+
+    pts = mesh.point_set.points
+    colors = mesh.point_colors.astype(np.float32)
+
+    xs = np.linspace(0.0, float(width - 1), out_w, dtype=np.float64)
+    # Cartesian Y-up: row 0 (top of output image) corresponds to y = height - 1
+    ys = np.linspace(float(height - 1), 0.0, out_h, dtype=np.float64)
+    grid_x, grid_y = np.meshgrid(xs, ys)
+
+    interp = LinearNDInterpolator(pts, colors, fill_value=0.0)
+    rendered = interp(grid_x, grid_y)
+    return np.clip(np.round(rendered), 0, 255).astype(np.uint8)
 
 
 def _prepare_rgb_image(
@@ -456,7 +553,7 @@ def image_to_point_mesh(
     *,
     point_count: int = 3000,
     edge_weight: float = 0.78,
-    max_dimension: int = 900,
+    max_dimension: int = 800,
     refinement_passes: int = 2,
     importance_map: ArrayLike | None = None,
     seed: int | None = 42,

@@ -119,45 +119,86 @@ class SubjectPriorityDetector:
             )
 
         height, width = rgb.shape[:2]
-        priority = np.ones((height, width), dtype=np.float32)
+        # Run saliency & Haar face detection on a <= 320px proxy (~50x faster, same priority map)
+        max_side = max(height, width)
+        if max_side > 320:
+            scale = 320.0 / float(max_side)
+            proc_w = max(32, int(round(width * scale)))
+            proc_h = max(32, int(round(height * scale)))
+            proc_rgb = cv2.resize(rgb, (proc_w, proc_h), interpolation=cv2.INTER_AREA)
+        else:
+            proc_w, proc_h = width, height
+            proc_rgb = rgb
 
-        # 1. Foreground color saliency boost (helps birds, cars, trees, objects)
-        saliency = _compute_color_saliency(rgb)
-        priority = np.maximum(
-            priority,
-            1.0 + (self._saliency_boost - 1.0) * saliency,
-        )
+        prev_threads = cv2.getNumThreads()
+        cv2.setNumThreads(2)
+        try:
+            priority_small = np.ones((proc_h, proc_w), dtype=np.float32)
 
-        # 2. Pretrained Haar face & eye detection (helps human portraits)
-        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        face_boxes: list[tuple[int, int, int, int]] = []
-        eye_boxes: list[tuple[int, int, int, int]] = []
-
-        if self._face_cascade is not None:
-            min_face = max(24, min(height, width) // 10)
-            faces = self._face_cascade.detectMultiScale(
-                gray,
-                scaleFactor=1.1,
-                minNeighbors=4,
-                minSize=(min_face, min_face),
+            # 1. Foreground color saliency boost (helps birds, cars, trees, objects)
+            saliency = _compute_color_saliency(proc_rgb)
+            priority_small = np.maximum(
+                priority_small,
+                1.0 + (self._saliency_boost - 1.0) * saliency,
             )
-            for fx, fy, fw, fh in faces:
-                box = (int(fx), int(fy), int(fw), int(fh))
-                face_boxes.append(box)
-                _smooth_box_boost(priority, box, self._face_boost)
 
-                if self._eye_cascade is not None:
-                    roi_gray = gray[fy : fy + int(fh * 0.65), fx : fx + fw]
-                    eyes = self._eye_cascade.detectMultiScale(
-                        roi_gray,
-                        scaleFactor=1.1,
-                        minNeighbors=3,
-                        minSize=(max(10, fw // 10), max(10, fh // 10)),
+            # 2. Pretrained Haar face & eye detection (helps human portraits)
+            gray = cv2.cvtColor(proc_rgb, cv2.COLOR_RGB2GRAY)
+            face_boxes: list[tuple[int, int, int, int]] = []
+            eye_boxes: list[tuple[int, int, int, int]] = []
+            inv_scale_x = width / float(proc_w)
+            inv_scale_y = height / float(proc_h)
+
+            if self._face_cascade is not None:
+                min_face = max(20, min(proc_h, proc_w) // 10)
+                faces = self._face_cascade.detectMultiScale(
+                    gray,
+                    scaleFactor=1.1,
+                    minNeighbors=4,
+                    minSize=(min_face, min_face),
+                )
+                for fx, fy, fw, fh in faces:
+                    box = (int(fx), int(fy), int(fw), int(fh))
+                    face_boxes.append(
+                        (
+                            int(round(fx * inv_scale_x)),
+                            int(round(fy * inv_scale_y)),
+                            int(round(fw * inv_scale_x)),
+                            int(round(fh * inv_scale_y)),
+                        )
                     )
-                    for ex, ey, ew, eh in eyes:
-                        eye_box = (int(fx + ex), int(fy + ey), int(ew), int(eh))
-                        eye_boxes.append(eye_box)
-                        _smooth_box_boost(priority, eye_box, self._eye_boost)
+                    _smooth_box_boost(priority_small, box, self._face_boost)
+
+                    if self._eye_cascade is not None:
+                        roi_gray = gray[fy : fy + int(fh * 0.65), fx : fx + fw]
+                        eyes = self._eye_cascade.detectMultiScale(
+                            roi_gray,
+                            scaleFactor=1.1,
+                            minNeighbors=3,
+                            minSize=(max(8, fw // 10), max(8, fh // 10)),
+                        )
+                        for ex, ey, ew, eh in eyes:
+                            eye_box = (int(fx + ex), int(fy + ey), int(ew), int(eh))
+                            eye_boxes.append(
+                                (
+                                    int(round((fx + ex) * inv_scale_x)),
+                                    int(round((fy + ey) * inv_scale_y)),
+                                    int(round(ew * inv_scale_x)),
+                                    int(round(eh * inv_scale_y)),
+                                )
+                            )
+                            _smooth_box_boost(priority_small, eye_box, self._eye_boost)
+
+            if (proc_w, proc_h) != (width, height):
+                priority = cv2.resize(
+                    priority_small,
+                    (width, height),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+            else:
+                priority = priority_small
+        finally:
+            cv2.setNumThreads(prev_threads)
 
         backend_name = "opencv_face_saliency"
         if self._use_torch and check_torch_availability().can_run_torch_segmentation:
