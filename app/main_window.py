@@ -21,38 +21,53 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
     QGraphicsScene,
 )
 
 from app.canvas import CanvasLayers, CanvasView, build_canvas_layers
-from engine.data import PointSet
+from engine.data import PointSet, Shape
 from engine.export import (
+    export_fabrication_dxf,
+    export_fabrication_svg,
+    export_mesh_to_binary_stl,
     export_outlines_to_svg,
     export_point_mesh_to_svg,
     export_shapes_to_svg,
 )
-from engine.geometry import OutlinePath
+from engine.geometry import (
+    OutlinePath,
+    build_fabrication_3d,
+    optimize_score_stroke_order,
+    run_preflight_check,
+)
 from engine.pipeline import (
     PipelineConfig,
     PipelineResult,
     process_point_set,
+    run_centerline_pipeline,
     run_combined_pipeline,
     run_image_mesh_pipeline,
     run_outline_pipeline,
+    run_photo_cutout_pipeline,
+    run_plaque_pipeline,
     run_point_pipeline,
     run_prompt_pipeline,
     run_sketch_pipeline,
 )
 from engine.procedural import supported_objects
+from shapely.geometry import Polygon
 
 
 class _WorkerSignals(QObject):
@@ -103,7 +118,6 @@ class MainWindow(QMainWindow):
         self._canvas.stroke_drawn.connect(self._on_stroke_drawn)
         self._canvas.dot_add_requested.connect(self._on_dot_add)
         self._canvas.dot_delete_requested.connect(self._on_dot_delete)
-        self._canvas.brush_radius_adjusted.connect(self._warp_radius_spin.setValue) if hasattr(self, "_warp_radius_spin") else None
 
         undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
         undo_shortcut.activated.connect(self._on_undo_edit)
@@ -119,8 +133,36 @@ class MainWindow(QMainWindow):
             shortcut.activated.connect(lambda i=idx: self._tool_combo.setCurrentIndex(i))
         self._run_generated_points_pipeline()
 
+    def _make_collapsible_section(
+        self,
+        title: str,
+        content_widget: QWidget,
+        *,
+        expanded: bool = False,
+    ) -> tuple[QToolButton, QWidget]:
+        """Wrap ``content_widget`` under a simple clickable expand/collapse header."""
+        toggle = QToolButton()
+        toggle.setText(title)
+        toggle.setCheckable(True)
+        toggle.setChecked(expanded)
+        toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        toggle.setStyleSheet("QToolButton { border: none; font-weight: bold; padding: 4px 0px; }")
+        content_widget.setVisible(expanded)
+
+        def _on_toggle(checked: bool) -> None:
+            content_widget.setVisible(checked)
+            toggle.setArrowType(
+                Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow
+            )
+
+        toggle.toggled.connect(_on_toggle)
+        return toggle, content_widget
+
     def _build_ui(self) -> None:
-        """Construct the control sidebar, canvas viewport, and status bar."""
+        """Construct the simple 3-step sidebar, canvas viewport, and status bar."""
         central = QWidget(self)
         root_layout = QHBoxLayout(central)
         root_layout.setContentsMargins(8, 8, 8, 8)
@@ -131,107 +173,275 @@ class MainWindow(QMainWindow):
         controls_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         controls_layout.setSpacing(10)
 
-        controls_layout.addWidget(self._create_prompt_group())
-        controls_layout.addWidget(self._create_actions_group())
-        controls_layout.addWidget(self._create_layers_group())
-        controls_layout.addWidget(self._create_parameters_group())
+        # Primary guided workflow (always visible & beginner-friendly)
+        controls_layout.addWidget(self._create_start_group())
+        controls_layout.addWidget(self._create_export_group())
         controls_layout.addWidget(self._create_summary_group())
+        controls_layout.addWidget(self._create_view_layers_group())
+
+        # Secondary/power-user controls tucked neatly out of the way by default
+        self._more_modes_toggle, more_modes_box = self._make_collapsible_section(
+            "More Modes (Artistic & Dots)",
+            self._create_more_modes_group(),
+            expanded=False,
+        )
+        self._edit_tools_toggle, edit_tools_box = self._make_collapsible_section(
+            "Edit & Dot Tools",
+            self._create_edit_tools_group(),
+            expanded=False,
+        )
+        self._advanced_toggle, advanced_box = self._make_collapsible_section(
+            "Advanced Settings",
+            self._create_parameters_group(),
+            expanded=False,
+        )
+
+        controls_layout.addWidget(self._more_modes_toggle)
+        controls_layout.addWidget(more_modes_box)
+        controls_layout.addWidget(self._edit_tools_toggle)
+        controls_layout.addWidget(edit_tools_box)
+        controls_layout.addWidget(self._advanced_toggle)
+        controls_layout.addWidget(advanced_box)
         controls_layout.addStretch(1)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(330)
+        scroll.setFixedWidth(340)
         scroll.setWidget(controls_container)
 
         root_layout.addWidget(scroll)
         root_layout.addWidget(self._canvas, stretch=1)
         self.setCentralWidget(central)
 
-        self.statusBar().showMessage("Ready")
+        self.statusBar().showMessage(
+            "Start: click '1. Photo Cutout' or '2. B&W Logo / Sketch' on the left."
+        )
 
-    def _create_prompt_group(self) -> QGroupBox:
-        """Create the 'What do you want to make?' prompt input and Build button."""
-        group = QGroupBox("What do you want to make?")
+    def _create_start_group(self) -> QGroupBox:
+        """Create the simple primary image-import step."""
+        group = QGroupBox("Step 1 — Open Image or Sketch")
         layout = QVBoxLayout(group)
 
-        self._prompt_input = QLineEdit()
-        self._prompt_input.setPlaceholderText("e.g. house, bird, tree, car, house and tree")
-        self._prompt_input.returnPressed.connect(self._on_build_from_prompt)
+        self._import_cutout_btn = QPushButton("1. Photo Cutout (Laser / Sticker)...")
+        self._import_cutout_btn.setStyleSheet(
+            "QPushButton { background-color: #1f6feb; color: white; font-weight: bold; "
+            "padding: 8px; border-radius: 5px; }"
+            "QPushButton:hover { background-color: #1a5fcc; }"
+            "QPushButton:disabled { background-color: #7d8590; }"
+        )
+        self._import_cutout_btn.clicked.connect(self._on_import_photo_cutout)
 
-        self._build_prompt_btn = QPushButton("Build Picture from Dots")
-        self._build_prompt_btn.clicked.connect(self._on_build_from_prompt)
+        self._include_engrave_cb = QCheckBox("Include dark details (Engrave layer)")
+        self._include_engrave_cb.setChecked(True)
 
-        hint = QLabel("Try: " + ", ".join(supported_objects()))
+        self._include_score_cb = QCheckBox("Include fine lines (Score: smile, fingers)")
+        self._include_score_cb.setChecked(True)
+
+        self._smart_cutout_cb = QCheckBox("Smart AI Cutout (best for anime & photos)")
+        self._smart_cutout_cb.setChecked(True)
+
+        self._cutout_model_combo = QComboBox()
+        self._cutout_model_combo.addItem("General Photo (IS-Net)", "isnet-general-use")
+        self._cutout_model_combo.addItem("Anime / Illustration (IS-Net Anime)", "isnet-anime")
+        self._cutout_model_combo.addItem("Classic Photo (U2-Net)", "u2net")
+
+        model_row = QHBoxLayout()
+        model_row.addWidget(QLabel("AI Model:"))
+        model_row.addWidget(self._cutout_model_combo)
+
+        self._import_sketch_btn = QPushButton("2. B&W Logo / Sketch...")
+        self._import_sketch_btn.setStyleSheet("QPushButton { padding: 7px; font-weight: bold; }")
+        self._import_sketch_btn.clicked.connect(self._on_import_sketch)
+
+        self._import_centerline_btn = QPushButton("3. Single-Line Sketch (Plotter / Score)...")
+        self._import_centerline_btn.setStyleSheet("QPushButton { padding: 7px; font-weight: bold; }")
+        self._import_centerline_btn.clicked.connect(self._on_import_centerline)
+
+        self._import_plaque_btn = QPushButton("4. Wood Plaque / Halftone (Wallpapers)...")
+        self._import_plaque_btn.setStyleSheet("QPushButton { padding: 7px; font-weight: bold; }")
+        self._import_plaque_btn.clicked.connect(self._on_import_plaque)
+
+        self._plaque_hole_cb = QCheckBox("Add top hanging hole on plaque")
+        self._plaque_hole_cb.setChecked(False)
+
+        self._invert_sketch_cb = QCheckBox("White logo on dark background (Invert)")
+        self._invert_sketch_cb.setChecked(False)
+
+        hint = QLabel(
+            "Photo Cutout: stickers & characters.\n"
+            "Wood Plaque: glowing/full-frame wallpapers (halftone burn)."
+        )
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #555555; font-size: 11px;")
+        hint.setStyleSheet("color: #888888; font-size: 11px;")
 
-        layout.addWidget(self._prompt_input)
-        layout.addWidget(self._build_prompt_btn)
+        layout.addWidget(self._import_cutout_btn)
+        layout.addWidget(self._smart_cutout_cb)
+        layout.addLayout(model_row)
+        layout.addWidget(self._include_engrave_cb)
+        layout.addWidget(self._include_score_cb)
+        layout.addSpacing(4)
+        layout.addWidget(self._import_sketch_btn)
+        layout.addWidget(self._import_centerline_btn)
+        layout.addWidget(self._import_plaque_btn)
+        layout.addWidget(self._plaque_hole_cb)
+        layout.addWidget(self._invert_sketch_cb)
         layout.addWidget(hint)
         return group
 
-    def _create_actions_group(self) -> QGroupBox:
-        """Create import, generation, and export action buttons."""
-        group = QGroupBox("Actions")
+    def _create_export_group(self) -> QGroupBox:
+        """Create the simple Step 2 export section with inline millimeter width."""
+        group = QGroupBox("Step 2 — Export Ready File")
         layout = QVBoxLayout(group)
 
-        self._run_btn = QPushButton("Generate & Run Pipeline")
-        self._run_btn.clicked.connect(self._run_generated_points_pipeline)
+        size_row = QHBoxLayout()
+        size_row.addWidget(QLabel("Target Width (mm):"))
+        self._export_width_mm_spin = QDoubleSpinBox()
+        self._export_width_mm_spin.setRange(5.0, 2000.0)
+        self._export_width_mm_spin.setSingleStep(10.0)
+        self._export_width_mm_spin.setValue(100.0)
+        self._export_width_mm_spin.setSuffix(" mm")
+        size_row.addWidget(self._export_width_mm_spin)
+        layout.addLayout(size_row)
 
-        self._import_combined_btn = QPushButton("Import 2D Image (Smooth + Bezier Outlines)...")
-        self._import_combined_btn.clicked.connect(self._on_import_combined)
+        margin_row = QHBoxLayout()
+        margin_row.addWidget(QLabel("Cut Margin (Sticker):"))
+        self._cut_margin_slider = QSlider(Qt.Orientation.Horizontal)
+        self._cut_margin_slider.setRange(0, 40)  # 0.0 to 20.0 mm in 0.5 mm steps
+        self._cut_margin_slider.setValue(0)
+        self._cut_margin_spin = QDoubleSpinBox()
+        self._cut_margin_spin.setRange(0.0, 20.0)
+        self._cut_margin_spin.setSingleStep(0.5)
+        self._cut_margin_spin.setValue(0.0)
+        self._cut_margin_spin.setSuffix(" mm")
+        self._cut_margin_slider.valueChanged.connect(
+            lambda v: self._cut_margin_spin.setValue(v * 0.5)
+        )
+        self._cut_margin_spin.valueChanged.connect(
+            lambda v: self._cut_margin_slider.setValue(int(round(v * 2.0)))
+        )
+        margin_row.addWidget(self._cut_margin_slider)
+        margin_row.addWidget(self._cut_margin_spin)
+        layout.addLayout(margin_row)
 
-        self._import_outlines_btn = QPushButton("Import 2D Image (Vector Outlines)...")
-        self._import_outlines_btn.clicked.connect(self._on_import_outlines)
+        self._calibration_square_cb = QCheckBox("Add 10 mm scale-check square")
+        self._calibration_square_cb.setChecked(True)
+        layout.addWidget(self._calibration_square_cb)
 
-        self._import_mesh_btn = QPushButton("Import 2D Image (Point Mesh)...")
-        self._import_mesh_btn.clicked.connect(self._on_import_image_mesh)
+        self._export_fab_svg_btn = QPushButton("Export Fabrication SVG (mm)...")
+        self._export_fab_svg_btn.setStyleSheet(
+            "QPushButton { background-color: #238636; color: white; font-weight: bold; "
+            "padding: 8px; border-radius: 5px; }"
+            "QPushButton:hover { background-color: #2ea043; }"
+            "QPushButton:disabled { background-color: #7d8590; }"
+        )
+        self._export_fab_svg_btn.clicked.connect(self._on_export_fabrication_svg)
+        layout.addWidget(self._export_fab_svg_btn)
 
-        self._import_sketch_btn = QPushButton("Import B&W Sketch...")
-        self._import_sketch_btn.clicked.connect(self._on_import_sketch)
+        self._export_dxf_btn = QPushButton("Export DXF (mm — CNC / Laser)...")
+        self._export_dxf_btn.clicked.connect(self._on_export_fabrication_dxf)
+        layout.addWidget(self._export_dxf_btn)
 
-        self._load_points_btn = QPushButton("Load PointSet JSON...")
-        self._load_points_btn.clicked.connect(self._on_load_points)
+        self._export_stl_btn = QPushButton("Export 3D STL (mm — 3D Print)...")
+        self._export_stl_btn.clicked.connect(self._on_export_3d_stl)
+        layout.addWidget(self._export_stl_btn)
 
-        self._save_points_btn = QPushButton("Save PointSet JSON...")
-        self._save_points_btn.clicked.connect(self._on_save_points)
+        self._preflight_btn = QPushButton("Run Preflight Check")
+        self._preflight_btn.clicked.connect(self._on_run_preflight)
+        layout.addWidget(self._preflight_btn)
 
-        self._export_svg_btn = QPushButton("Export SVG...")
+        self._export_svg_btn = QPushButton("Export Basic SVG...")
         self._export_svg_btn.clicked.connect(self._on_export_svg)
-
-        self._fit_view_btn = QPushButton("Fit Canvas to View")
-        self._fit_view_btn.clicked.connect(self._canvas.fit_contents)
-
-        for btn in (
-            self._run_btn,
-            self._import_combined_btn,
-            self._import_outlines_btn,
-            self._import_mesh_btn,
-            self._import_sketch_btn,
-            self._load_points_btn,
-            self._save_points_btn,
-            self._export_svg_btn,
-            self._fit_view_btn,
-        ):
-            layout.addWidget(btn)
-
+        layout.addWidget(self._export_svg_btn)
         return group
 
-    def _create_layers_group(self) -> QGroupBox:
-        """Create visibility checkboxes for each intermediate pipeline layer."""
-        group = QGroupBox("Visual Layers")
+    def _create_view_layers_group(self) -> QGroupBox:
+        """Create clean visibility toggles and Fit View shortcut."""
+        group = QGroupBox("Display Layers")
         layout = QVBoxLayout(group)
 
+        self._preview_mode_combo = QComboBox()
+        self._preview_mode_combo.addItem("Cutout Photo (Checkerboard)", "cutout")
+        self._preview_mode_combo.addItem("Laser Preview (White Sheet)", "laser")
+        self._preview_mode_combo.currentIndexChanged.connect(self._on_preview_mode_changed)
+
+        preview_row = QHBoxLayout()
+        preview_row.addWidget(QLabel("Preview:"))
+        preview_row.addWidget(self._preview_mode_combo)
+        layout.addLayout(preview_row)
+
+        self._show_mesh_cb = QCheckBox("Preview / Color Layer")
+        self._show_mesh_cb.setChecked(True)
+        self._show_boundaries_cb = QCheckBox("Shape Boundaries (Cut / Engrave)")
+        self._show_boundaries_cb.setChecked(False)
         self._show_points_cb = QCheckBox("Points")
         self._show_points_cb.setChecked(True)
         self._show_edges_cb = QCheckBox("Neighbor Edges")
         self._show_edges_cb.setChecked(False)
         self._show_clusters_cb = QCheckBox("Clusters & Noise")
         self._show_clusters_cb.setChecked(False)
-        self._show_boundaries_cb = QCheckBox("Shape Boundaries")
-        self._show_boundaries_cb.setChecked(False)
-        self._show_mesh_cb = QCheckBox("Point Mesh (Color)")
-        self._show_mesh_cb.setChecked(True)
+
+        for cb in (
+            self._show_mesh_cb,
+            self._show_boundaries_cb,
+            self._show_points_cb,
+            self._show_edges_cb,
+            self._show_clusters_cb,
+        ):
+            cb.toggled.connect(self._apply_layer_visibility)
+            layout.addWidget(cb)
+
+        self._fit_view_btn = QPushButton("Fit Canvas to View")
+        self._fit_view_btn.clicked.connect(self._canvas.fit_contents)
+        layout.addWidget(self._fit_view_btn)
+        return group
+
+    def _create_more_modes_group(self) -> QGroupBox:
+        """Secondary artistic/procedural modes & JSON I/O."""
+        group = QGroupBox("Artistic & Dot Modes")
+        layout = QVBoxLayout(group)
+
+        self._prompt_input = QLineEdit()
+        self._prompt_input.setPlaceholderText("e.g. house, bird, tree, car")
+        self._prompt_input.returnPressed.connect(self._on_build_from_prompt)
+        self._build_prompt_btn = QPushButton("Build Picture from Dots")
+        self._build_prompt_btn.clicked.connect(self._on_build_from_prompt)
+
+        hint = QLabel("Templates: " + ", ".join(supported_objects()))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #777777; font-size: 11px;")
+
+        self._import_combined_btn = QPushButton("Import Smooth + Bezier Outlines...")
+        self._import_combined_btn.clicked.connect(self._on_import_combined)
+        self._import_outlines_btn = QPushButton("Import Vector Outlines...")
+        self._import_outlines_btn.clicked.connect(self._on_import_outlines)
+        self._import_mesh_btn = QPushButton("Import Low-Poly Point Mesh...")
+        self._import_mesh_btn.clicked.connect(self._on_import_image_mesh)
+        self._run_btn = QPushButton("Generate Dot Grid & Run")
+        self._run_btn.clicked.connect(self._run_generated_points_pipeline)
+        self._load_points_btn = QPushButton("Load PointSet JSON...")
+        self._load_points_btn.clicked.connect(self._on_load_points)
+        self._save_points_btn = QPushButton("Save PointSet JSON...")
+        self._save_points_btn.clicked.connect(self._on_save_points)
+
+        layout.addWidget(self._prompt_input)
+        layout.addWidget(self._build_prompt_btn)
+        layout.addWidget(hint)
+        for btn in (
+            self._import_combined_btn,
+            self._import_outlines_btn,
+            self._import_mesh_btn,
+            self._run_btn,
+            self._load_points_btn,
+            self._save_points_btn,
+        ):
+            layout.addWidget(btn)
+        return group
+
+    def _create_edit_tools_group(self) -> QGroupBox:
+        """Interactive dot-editing tools (for Vector Outlines & Point Mesh modes)."""
+        group = QGroupBox("Edit Controls")
+        layout = QVBoxLayout(group)
+
         self._tool_combo = QComboBox()
         self._tool_combo.addItems(
             [
@@ -254,25 +464,12 @@ class MainWindow(QMainWindow):
 
         self._undo_edit_btn = QPushButton("Undo (Ctrl+Z)")
         self._undo_edit_btn.clicked.connect(self._on_undo_edit)
-
         self._redo_edit_btn = QPushButton("Redo (Ctrl+Y)")
         self._redo_edit_btn.clicked.connect(self._on_redo_edit)
-
         self._reset_mesh_btn = QPushButton("Reset Image Edits")
         self._reset_mesh_btn.clicked.connect(self._on_reset_edits)
-
         self._subject_priority_cb = QCheckBox("ML Face/Subject Priority")
         self._subject_priority_cb.setChecked(True)
-
-        for cb in (
-            self._show_points_cb,
-            self._show_edges_cb,
-            self._show_clusters_cb,
-            self._show_boundaries_cb,
-            self._show_mesh_cb,
-        ):
-            cb.toggled.connect(self._apply_layer_visibility)
-            layout.addWidget(cb)
 
         tool_row = QHBoxLayout()
         tool_row.addWidget(QLabel("Edit Tool:"))
@@ -284,13 +481,13 @@ class MainWindow(QMainWindow):
         radius_row.addWidget(QLabel("Warp Radius:"))
         radius_row.addWidget(self._warp_radius_spin)
         layout.addLayout(radius_row)
+
         undo_redo_row = QHBoxLayout()
         undo_redo_row.addWidget(self._undo_edit_btn)
         undo_redo_row.addWidget(self._redo_edit_btn)
         layout.addLayout(undo_redo_row)
         layout.addWidget(self._reset_mesh_btn)
         layout.addWidget(self._subject_priority_cb)
-
         return group
 
     def _create_parameters_group(self) -> QGroupBox:
@@ -370,21 +567,33 @@ class MainWindow(QMainWindow):
             hull_ratio=self._ratio_spin.value(),
             simplify_tolerance=self._simplify_spin.value(),
             smooth_iterations=self._smooth_spin.value(),
+            dark_foreground=not self._invert_sketch_cb.isChecked(),
+            include_engrave_details=self._include_engrave_cb.isChecked(),
+            include_score_lines=self._include_score_cb.isChecked(),
+            use_smart_cutout=self._smart_cutout_cb.isChecked(),
+            cutout_model=str(self._cutout_model_combo.currentData()),
             use_subject_priority=self._subject_priority_cb.isChecked(),
         )
 
     def _set_busy(self, busy: bool, message: str) -> None:
         """Disable action triggers while background processing is running."""
         for btn in (
+            self._import_cutout_btn,
             self._build_prompt_btn,
             self._run_btn,
             self._import_combined_btn,
             self._import_outlines_btn,
             self._import_mesh_btn,
             self._import_sketch_btn,
+            self._import_centerline_btn,
+            self._import_plaque_btn,
             self._load_points_btn,
             self._save_points_btn,
             self._export_svg_btn,
+            self._export_fab_svg_btn,
+            self._export_dxf_btn,
+            self._export_stl_btn,
+            self._preflight_btn,
         ):
             btn.setEnabled(not busy)
         self.statusBar().showMessage(message)
@@ -486,19 +695,103 @@ class MainWindow(QMainWindow):
             f"Building Point Mesh from {Path(file_path).name}...",
         )
 
-    def _on_import_sketch(self) -> None:
+    def _on_preview_mode_changed(self) -> None:
+        if self._current_result is None:
+            return
+        mode = str(self._preview_mode_combo.currentData() or "cutout")
+        self._layers = build_canvas_layers(self._scene, self._current_result, preview_mode=mode)
+        self._apply_layer_visibility()
+
+    def _on_import_photo_cutout(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Import Sketch Image",
+            "Select Photo or Image to Cut Out",
             "",
             "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)",
         )
         if not file_path:
             return
+        self._show_mesh_cb.setChecked(True)
+        # In Laser Preview, the white sheet already draws crisp CUT/ENGRAVE lines.
+        mode = str(self._preview_mode_combo.currentData() or "cutout")
+        self._show_boundaries_cb.setChecked(mode != "laser")
+        self._show_points_cb.setChecked(False)
+        self._show_edges_cb.setChecked(False)
+        self._show_clusters_cb.setChecked(False)
+        self._tool_combo.setCurrentIndex(0)
+        config = self._read_config()
+        model_label = config.cutout_model if config.use_smart_cutout else "GrabCut"
+        self._start_worker(
+            lambda: run_photo_cutout_pipeline(Path(file_path), config),
+            f"Cutting out subject ({model_label}) from {Path(file_path).name}...",
+        )
+
+    def _on_import_plaque(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Full-Frame Photo / Wallpaper as Wood Plaque",
+            "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)",
+        )
+        if not file_path:
+            return
+        laser_idx = self._preview_mode_combo.findData("laser")
+        if laser_idx >= 0:
+            self._preview_mode_combo.setCurrentIndex(laser_idx)
+        self._cut_margin_spin.setValue(0.0)
+        self._show_mesh_cb.setChecked(True)
+        self._show_boundaries_cb.setChecked(False)
+        self._show_points_cb.setChecked(False)
+        self._show_edges_cb.setChecked(False)
+        self._show_clusters_cb.setChecked(False)
+        self._tool_combo.setCurrentIndex(0)
+        config = self._read_config()
+        hanging = self._plaque_hole_cb.isChecked()
+        self._start_worker(
+            lambda: run_plaque_pipeline(Path(file_path), config, hanging_hole=hanging),
+            f"Generating halftone Wood Plaque from {Path(file_path).name}...",
+        )
+
+    def _on_import_centerline(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Sketch for Single-Line Centerline Tracing",
+            "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)",
+        )
+        if not file_path:
+            return
+        self._show_boundaries_cb.setChecked(True)
+        self._show_points_cb.setChecked(False)
+        self._show_edges_cb.setChecked(False)
+        self._show_clusters_cb.setChecked(False)
+        self._show_mesh_cb.setChecked(False)
+        self._tool_combo.setCurrentIndex(0)
+        config = self._read_config()
+        self._start_worker(
+            lambda: run_centerline_pipeline(Path(file_path), config),
+            f"Tracing single-line centerlines from {Path(file_path).name}...",
+        )
+
+    def _on_import_sketch(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import B&W Logo or Sketch",
+            "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)",
+        )
+        if not file_path:
+            return
+        self._show_boundaries_cb.setChecked(True)
+        self._show_points_cb.setChecked(False)
+        self._show_edges_cb.setChecked(False)
+        self._show_clusters_cb.setChecked(False)
+        self._show_mesh_cb.setChecked(False)
+        self._tool_combo.setCurrentIndex(0)
         config = self._read_config()
         self._start_worker(
             lambda: run_sketch_pipeline(Path(file_path), config),
-            f"Extracting contours from {Path(file_path).name}...",
+            f"Extracting cut outlines from {Path(file_path).name}...",
         )
 
     def _on_load_points(self) -> None:
@@ -568,6 +861,181 @@ class MainWindow(QMainWindow):
                 file_path,
             )
         self.statusBar().showMessage(f"Exported SVG to {file_path}")
+
+    def _collect_fabrication_payload(self) -> tuple[dict[str, list[Shape]], list]:
+        """Collect normalized fabrication layers and SCORE strokes from current result."""
+        if self._current_result is None:
+            return {}, []
+        layers: dict[str, list[Shape]] = {}
+        if self._current_result.cutout_layers:
+            layers = dict(self._current_result.cutout_layers)
+        elif self._current_result.cleaned_shapes:
+            layers = {"CUT": self._current_result.cleaned_shapes}
+        elif self._current_result.outline_doc is not None:
+            cut_shapes: list[Shape] = []
+            for path in self._current_result.outline_doc.paths:
+                if path.closed and len(path.point_set) >= 3:
+                    poly = Polygon(path.point_set.points)
+                    if not poly.is_valid:
+                        poly = poly.buffer(0)
+                    if isinstance(poly, Polygon) and not poly.is_empty and poly.area > 1.0:
+                        cut_shapes.append(Shape(geometry=poly, shape_id=path.path_id))
+            if cut_shapes:
+                layers = {"CUT": cut_shapes}
+        return layers, list(self._current_result.score_strokes)
+
+    def _on_run_preflight(self) -> None:
+        layers, score_strokes = self._collect_fabrication_payload()
+        all_shapes = [s for group in layers.values() for s in group]
+        if not all_shapes and not score_strokes:
+            QMessageBox.information(
+                self,
+                "Preflight Check",
+                "Open an image or sketch in Step 1 first.",
+            )
+            return
+        report = run_preflight_check(
+            shapes=all_shapes,
+            strokes=score_strokes,
+            target_width_mm=float(self._export_width_mm_spin.value()),
+        )
+        lines = [report.summary_line()]
+        if score_strokes:
+            opt = optimize_score_stroke_order(score_strokes)
+            lines.append(
+                f"Plotter/Score travel reduced by {opt.reduction_pct:.1f}% "
+                f"({opt.raw_travel:.0f} -> {opt.optimized_travel:.0f} px)."
+            )
+        for issue in report.issues:
+            lines.append(f"- [{issue.severity.upper()}] {issue.message}")
+        QMessageBox.information(self, "Fabrication Preflight Check", "\n".join(lines))
+        self.statusBar().showMessage(report.summary_line())
+
+    def _on_export_3d_stl(self) -> None:
+        layers, _ = self._collect_fabrication_payload()
+        cut_shapes = layers.get("CUT", [])
+        if not cut_shapes:
+            QMessageBox.information(
+                self,
+                "Export 3D STL",
+                "Open a photo cutout, B&W logo/sketch, or wood plaque first.",
+            )
+            return
+        preset_labels = [
+            "Keychain / Embossed Sign (with keyring hole)",
+            "Cookie Cutter (1.2 mm blade + flange)",
+            "Flat Extrusion (solid silhouette)",
+        ]
+        preset_keys = ("keychain_sign", "cookie_cutter", "flat_extrusion")
+        choice, ok = QInputDialog.getItem(
+            self,
+            "3D Print Preset",
+            "Choose what to generate:",
+            preset_labels,
+            0,
+            False,
+        )
+        if not ok:
+            return
+        preset = preset_keys[preset_labels.index(choice)]
+        target_width_mm = float(self._export_width_mm_spin.value())
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export 3D Printable Binary STL",
+            f"pointart_{preset}.stl",
+            "STL Files (*.stl)",
+        )
+        if not file_path:
+            return
+        try:
+            fab3d = build_fabrication_3d(
+                cut_shapes,
+                layers.get("ENGRAVE", []),
+                preset=preset,
+                target_width_mm=target_width_mm,
+            )
+            export_mesh_to_binary_stl(fab3d.mesh, file_path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "3D STL Export Error", str(exc))
+            return
+        wt_text = "watertight" if fab3d.all_watertight else "check topology"
+        self.statusBar().showMessage(
+            f"Exported {target_width_mm:.0f}mm {preset} STL "
+            f"({fab3d.mesh.face_count} tris, {wt_text}) to {file_path}"
+        )
+
+    def _on_export_fabrication_dxf(self) -> None:
+        layers, score_strokes = self._collect_fabrication_payload()
+        if not layers and not score_strokes:
+            QMessageBox.information(
+                self,
+                "Export DXF",
+                "No cut outlines or score lines available yet. Use Step 1 to open an image.",
+            )
+            return
+        target_width_mm = float(self._export_width_mm_spin.value())
+        cut_margin_mm = float(self._cut_margin_spin.value())
+        cal_mm = 10.0 if self._calibration_square_cb.isChecked() else None
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Fabrication DXF (mm)",
+            "fabrication_cut.dxf",
+            "DXF Files (*.dxf)",
+        )
+        if not file_path:
+            return
+        export_fabrication_dxf(
+            layers,
+            file_path,
+            target_width_mm=target_width_mm,
+            cut_margin_mm=cut_margin_mm,
+            score_strokes=score_strokes if score_strokes else None,
+            optimize_order=True,
+            calibration_square_mm=cal_mm,
+        )
+        self.statusBar().showMessage(
+            f"Exported {target_width_mm:.0f}mm R2010 DXF to {file_path}"
+        )
+
+    def _on_export_fabrication_svg(self) -> None:
+        layers, score_strokes = self._collect_fabrication_payload()
+        if not layers and not score_strokes:
+            QMessageBox.information(
+                self,
+                "Export Fabrication SVG",
+                "No cut outlines or score lines available yet. Use Step 1 to open an image.",
+            )
+            return
+
+        target_width_mm = float(self._export_width_mm_spin.value())
+        cut_margin_mm = float(self._cut_margin_spin.value())
+        cal_mm = 10.0 if self._calibration_square_cb.isChecked() else None
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Fabrication SVG (mm)",
+            "fabrication_cut.svg",
+            "SVG Files (*.svg)",
+        )
+        if not file_path:
+            return
+        export_fabrication_svg(
+            layers,
+            file_path,
+            target_width_mm=target_width_mm,
+            cut_margin_mm=cut_margin_mm,
+            score_strokes=score_strokes if score_strokes else None,
+            fit_bezier=True,
+            optimize_order=True,
+            calibration_square_mm=cal_mm,
+        )
+        parts = [f"{len(v)} {k}" for k, v in layers.items()]
+        if score_strokes:
+            parts.append(f"{len(score_strokes)} SCORE")
+        layer_summary = " + ".join(parts)
+        margin_note = f", +{cut_margin_mm:.1f}mm margin" if cut_margin_mm > 0.0 else ""
+        self.statusBar().showMessage(
+            f"Exported {target_width_mm:.0f}mm SVG ({layer_summary}{margin_note}) to {file_path}"
+        )
 
     def _on_tool_changed(self, index: int) -> None:
         modes = ("pan", "warp", "draw", "edit_dots")
@@ -694,13 +1162,21 @@ class MainWindow(QMainWindow):
             raw_shapes=self._current_result.raw_shapes,
             cleaned_shapes=self._current_result.cleaned_shapes,
             warnings=self._current_result.warnings,
+            point_mesh=self._current_result.point_mesh,
             outline_doc=updated_doc,
+            smooth_shading_image=self._current_result.smooth_shading_image,
+            cutout_layers=self._current_result.cutout_layers,
+            cutout_preview_image=self._current_result.cutout_preview_image,
+            laser_preview_image=self._current_result.laser_preview_image,
+            cutout_backend=self._current_result.cutout_backend,
+            score_strokes=self._current_result.score_strokes,
         )
         self._canvas.set_editable_points(new_ps.points)
         if affected_paths is not None:
             self._layers.update_outline_paths(affected_paths, updated_doc)
         else:
-            self._layers = build_canvas_layers(self._scene, self._current_result)
+            mode = str(self._preview_mode_combo.currentData() or "cutout")
+            self._layers = build_canvas_layers(self._scene, self._current_result, preview_mode=mode)
             self._apply_layer_visibility()
 
     def _apply_updated_mesh(self, updated_mesh, affected_indices=None) -> None:
@@ -714,6 +1190,13 @@ class MainWindow(QMainWindow):
             cleaned_shapes=self._current_result.cleaned_shapes,
             warnings=self._current_result.warnings,
             point_mesh=updated_mesh,
+            outline_doc=self._current_result.outline_doc,
+            smooth_shading_image=self._current_result.smooth_shading_image,
+            cutout_layers=self._current_result.cutout_layers,
+            cutout_preview_image=self._current_result.cutout_preview_image,
+            laser_preview_image=self._current_result.laser_preview_image,
+            cutout_backend=self._current_result.cutout_backend,
+            score_strokes=self._current_result.score_strokes,
         )
         self._canvas.set_editable_points(updated_mesh.point_set.points)
         if affected_indices is not None:
@@ -723,7 +1206,8 @@ class MainWindow(QMainWindow):
                 updated_mesh.triangles,
             )
         else:
-            self._layers = build_canvas_layers(self._scene, self._current_result)
+            mode = str(self._preview_mode_combo.currentData() or "cutout")
+            self._layers = build_canvas_layers(self._scene, self._current_result, preview_mode=mode)
             self._apply_layer_visibility()
 
     def _on_undo_edit(self) -> None:
@@ -770,18 +1254,50 @@ class MainWindow(QMainWindow):
         self._original_outline_doc = result.outline_doc
         self._undo_stack.clear()
         self._redo_stack.clear()
-        self._layers = build_canvas_layers(self._scene, result)
+        mode = str(self._preview_mode_combo.currentData() or "cutout")
+        self._layers = build_canvas_layers(self._scene, result, preview_mode=mode)
         self._canvas.set_editable_points(result.point_set.points)
         self._apply_layer_visibility()
         self._canvas.fit_contents()
 
-        summary_lines = [
-            f"Points: {len(result.point_set)}",
-            f"Neighbor Edges: {result.neighbor_graph.edge_count}",
-            f"Clusters: {result.cluster_result.cluster_count} "
-            f"(Noise: {result.cluster_result.noise_count})",
-            f"Shapes: {len(result.cleaned_shapes)}",
-        ]
+        summary_lines: list[str] = []
+        if result.cutout_backend == "clahe_halftone_plaque":
+            dot_n = len(result.cutout_layers.get("ENGRAVE", []))
+            score_n = len(result.score_strokes)
+            summary_lines.append(
+                f"Wood Plaque ready: {dot_n} halftone dots + {score_n} sharp edge lines"
+            )
+            summary_lines.append(
+                f"Target export width: {self._export_width_mm_spin.value():.0f} mm"
+            )
+        elif result.cutout_layers:
+            cut_n = len(result.cutout_layers.get("CUT", []))
+            eng_n = len(result.cutout_layers.get("ENGRAVE", []))
+            score_n = len(result.score_strokes)
+            summary_lines.append(
+                f"Ready to export: {cut_n} Cut + {eng_n} Engrave + {score_n} Score line(s)"
+            )
+            if result.cutout_backend:
+                summary_lines.append(f"Backend: {result.cutout_backend}")
+            summary_lines.append(
+                f"Target export width: {self._export_width_mm_spin.value():.0f} mm"
+            )
+        elif result.score_strokes:
+            summary_lines.append(
+                f"Ready to export: {len(result.score_strokes)} single-line Score stroke(s)"
+            )
+            summary_lines.append(
+                f"Target export width: {self._export_width_mm_spin.value():.0f} mm"
+            )
+        summary_lines.extend(
+            [
+                f"Points: {len(result.point_set)}",
+                f"Neighbor Edges: {result.neighbor_graph.edge_count}",
+                f"Clusters: {result.cluster_result.cluster_count} "
+                f"(Noise: {result.cluster_result.noise_count})",
+                f"Shapes: {len(result.cleaned_shapes)}",
+            ]
+        )
         if result.outline_doc is not None:
             summary_lines.append(f"Outline Paths: {len(result.outline_doc.paths)}")
         if result.point_mesh is not None:

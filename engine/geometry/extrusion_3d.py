@@ -59,6 +59,27 @@ class TriangleMesh:
     def face_count(self) -> int:
         return int(self.faces.shape[0])
 
+    @property
+    def bounds(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """Return ``((min_x, min_y, min_z), (max_x, max_y, max_z))``."""
+        if self.vertex_count == 0:
+            return ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        mins = np.min(self.vertices, axis=0)
+        maxs = np.max(self.vertices, axis=0)
+        return (
+            (float(mins[0]), float(mins[1]), float(mins[2])),
+            (float(maxs[0]), float(maxs[1]), float(maxs[2])),
+        )
+
+    def signed_volume(self) -> float:
+        """Compute signed mesh volume (positive for outward-facing closed manifolds)."""
+        if self.face_count == 0:
+            return 0.0
+        v0 = self.vertices[self.faces[:, 0]]
+        v1 = self.vertices[self.faces[:, 1]]
+        v2 = self.vertices[self.faces[:, 2]]
+        return float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
+
     def is_watertight_manifold(self) -> bool:
         """Return True if every directed edge (a, b) has exactly one opposite (b, a)."""
         if self.face_count == 0:
@@ -127,8 +148,10 @@ def _extrude_single_polygon(
     vertex_lookup: dict[tuple[float, float, float], int] = {}
     faces: list[tuple[int, int, int]] = []
 
+    weld_tol = 1e-6
+
     def _get_idx(x: float, y: float, z: float) -> int:
-        key = (round(x, 9), round(y, 9), round(z, 9))
+        key = (int(round(x / weld_tol)), int(round(y / weld_tol)), int(round(z / weld_tol)))
         existing = vertex_lookup.get(key)
         if existing is not None:
             return existing
@@ -226,4 +249,27 @@ def extrude_shape_to_mesh(
             "depth": float(depth),
             "z_offset": float(z_offset),
         },
+    )
+
+
+def merge_triangle_meshes(
+    meshes: list[TriangleMesh] | tuple[TriangleMesh, ...],
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> TriangleMesh:
+    """Concatenate multiple validated TriangleMeshes into one multi-body mesh."""
+    non_empty = [m for m in meshes if m.vertex_count > 0 and m.face_count > 0]
+    if not non_empty:
+        raise ValueError("Cannot merge empty mesh list.")
+    vert_chunks: list[NDArray[np.float64]] = []
+    face_chunks: list[NDArray[np.int64]] = []
+    offset = 0
+    for mesh in non_empty:
+        vert_chunks.append(mesh.vertices)
+        face_chunks.append(mesh.faces + offset)
+        offset += mesh.vertex_count
+    return TriangleMesh(
+        vertices=np.vstack(vert_chunks),
+        faces=np.vstack(face_chunks),
+        metadata=dict(metadata) if metadata else {"merged_parts": len(non_empty)},
     )

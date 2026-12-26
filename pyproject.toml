@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pointart-engine"
+version = "0.5.0"
+description = "Local-first fabrication prep studio: convert images and sketches into cut-ready SVG/DXF and watertight 3D printable STL files."
+readme = "README.md"
+license = { text = "PolyForm-Noncommercial-1.0.0" }
+requires-python = ">=3.13"
+dependencies = [
+    "numpy>=2.0",
+    "matplotlib>=3.9",
+    "scipy>=1.14",
+    "scikit-learn>=1.5",
+    "scikit-image>=0.26",
+    "shapely>=2.0",
+    "opencv-python>=4.10",
+    "pillow>=11.0",
+    "ezdxf>=1.4",
+    "PySide6>=6.8",
+]
+
+[project.optional-dependencies]
+smart-cutout = [
+    "onnxruntime>=1.20",
+    "rembg>=2.0",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+pointart-engine = "app.main:main"
+
+[tool.setuptools.packages.find]
+include = ["app*", "engine*", "ai*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

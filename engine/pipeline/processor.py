@@ -15,6 +15,7 @@ from engine.generation.sampling import (
     generate_uniform_points,
 )
 from engine.geometry.boundaries import extract_cluster_boundaries
+from engine.geometry.centerline import CenterlineStroke, extract_sketch_centerlines
 from engine.geometry.outlines import OutlineDocument, image_to_outlines
 from engine.geometry.smoothing import simplify_shape, smooth_shape_chaikin
 from engine.geometry.triangulation import (
@@ -23,6 +24,8 @@ from engine.geometry.triangulation import (
     rasterize_smooth_point_mesh,
 )
 from engine.image.contours import sketch_to_contours
+from engine.image.cutout import extract_photo_cutout, render_laser_preview
+from engine.image.plaque import generate_wood_plaque
 from engine.procedural.builder import build_object_on_point_set
 from engine.spatial.clustering import ClusterResult, cluster_points_dbscan
 from engine.spatial.neighbors import NeighborGraph, find_k_nearest_neighbors
@@ -45,6 +48,11 @@ class PipelineConfig:
     smooth_iterations: int = 1
     sketch_method: str = "otsu"
     sketch_min_area: float = 25.0
+    dark_foreground: bool = True
+    include_engrave_details: bool = True
+    include_score_lines: bool = True
+    use_smart_cutout: bool = True
+    cutout_model: str = "isnet-general-use"
     use_subject_priority: bool = True
 
 
@@ -61,6 +69,11 @@ class PipelineResult:
     point_mesh: PointMesh | None = None
     outline_doc: OutlineDocument | None = None
     smooth_shading_image: np.ndarray | None = None
+    cutout_layers: dict[str, list[Shape]] = field(default_factory=dict)
+    cutout_preview_image: np.ndarray | None = None
+    laser_preview_image: np.ndarray | None = None
+    cutout_backend: str = ""
+    score_strokes: list[CenterlineStroke] = field(default_factory=list)
 
 
 def _clean_shapes(
@@ -181,6 +194,7 @@ def run_sketch_pipeline(
     sketch_res = sketch_to_contours(
         image_path,
         method=cfg.sketch_method,
+        dark_foreground=cfg.dark_foreground,
         min_area=cfg.sketch_min_area,
         simplify_tolerance=cfg.simplify_tolerance if cfg.simplify_tolerance > 0.0 else None,
     )
@@ -213,6 +227,182 @@ def run_sketch_pipeline(
         raw_shapes=list(sketch_res.shapes),
         cleaned_shapes=cleaned_shapes,
         warnings=warnings,
+    )
+
+
+def run_photo_cutout_pipeline(
+    image_path: str | Path,
+    config: PipelineConfig | None = None,
+) -> PipelineResult:
+    """Isolate a photo's main subject into CUT + ENGRAVE fabrication vector layers.
+
+    Prefers the local ONNX Smart AI Cutout backend (``rembg`` / ``IS-Net`` / ``U2-Net``)
+    when ``config.use_smart_cutout=True`` and installed, and falls back cleanly to the
+    hardened zero-dependency CIELAB + GrabCut backend on any unavailability or error.
+    """
+    cfg = config or PipelineConfig()
+    tol = cfg.simplify_tolerance if cfg.simplify_tolerance > 0.0 else 0.8
+    fallback_warnings: list[str] = []
+    mask_override = None
+    backend_name = "cielab_plane_grabcut"
+
+    if cfg.use_smart_cutout:
+        from ai.cutout import (
+            check_smart_cutout_availability,
+            predict_smart_foreground_mask,
+        )
+        from engine.image.preprocessing import load_sketch_image
+
+        avail = check_smart_cutout_availability()
+        if avail.is_available:
+            try:
+                rgb_full = load_sketch_image(image_path)
+                mask_override = predict_smart_foreground_mask(
+                    rgb_full,
+                    model_name=cfg.cutout_model,
+                )
+                backend_name = f"smart_onnx:{cfg.cutout_model}"
+            except Exception as exc:  # noqa: BLE001 - safe fallback to GrabCut
+                fallback_warnings.append(
+                    f"Smart AI Cutout unavailable ({exc}); used GrabCut fallback."
+                )
+        else:
+            fallback_warnings.append(
+                "Smart AI Cutout (rembg/onnxruntime) not installed; used GrabCut fallback."
+            )
+
+    cutout = extract_photo_cutout(
+        image_path,
+        min_area=max(cfg.sketch_min_area, 80.0),
+        simplify_tolerance=max(tol, 0.4),
+        include_engrave_details=cfg.include_engrave_details,
+        include_score_lines=cfg.include_score_lines,
+        fill_interior=True,
+        mask_override=mask_override,
+        backend_name=backend_name,
+    )
+    laser_preview = render_laser_preview(cutout) if cutout.cut_shapes else None
+    all_shapes = cutout.cut_shapes + cutout.engrave_shapes
+    boundary_pts = [
+        s.boundary_points.points for s in all_shapes if s.boundary_points is not None
+    ]
+    merged_pts = (
+        np.vstack(boundary_pts) if boundary_pts else np.empty((0, 2), dtype=np.float64)
+    )
+    point_set = PointSet(
+        points=merged_pts,
+        metadata={"source": "photo_cutout", "path": str(image_path), "backend": backend_name},
+    )
+    return PipelineResult(
+        point_set=point_set,
+        neighbor_graph=NeighborGraph(
+            point_set=point_set,
+            edges=np.empty((0, 2), dtype=np.int64),
+            distances=np.empty(0, dtype=np.float64),
+            metadata={"method": backend_name},
+        ),
+        cluster_result=ClusterResult(
+            point_set=point_set,
+            labels=np.zeros(len(point_set), dtype=np.int64),
+            metadata={"method": backend_name},
+        ),
+        raw_shapes=all_shapes,
+        cleaned_shapes=all_shapes,
+        warnings=fallback_warnings + list(cutout.warnings),
+        cutout_layers=cutout.all_layers,
+        cutout_preview_image=cutout.preview_rgba,
+        laser_preview_image=laser_preview,
+        cutout_backend=backend_name,
+        score_strokes=list(cutout.score_strokes),
+    )
+
+
+def run_centerline_pipeline(
+    image_path: str | Path,
+    config: PipelineConfig | None = None,
+) -> PipelineResult:
+    """Trace a sketch or line-art drawing into single-line open SCORE centerlines."""
+    cfg = config or PipelineConfig()
+    res = extract_sketch_centerlines(
+        image_path,
+        use_adaptive_lighting=True,
+        dark_foreground=cfg.dark_foreground,
+    )
+    all_pts = (
+        np.vstack([st.points for st in res.strokes])
+        if res.strokes
+        else np.empty((0, 2), dtype=np.float64)
+    )
+    point_set = PointSet(
+        points=all_pts,
+        metadata={"source": "centerline_sketch", "path": str(image_path)},
+    )
+    return PipelineResult(
+        point_set=point_set,
+        neighbor_graph=NeighborGraph(
+            point_set=point_set,
+            edges=np.empty((0, 2), dtype=np.int64),
+            distances=np.empty(0, dtype=np.float64),
+            metadata={"method": "lee_skeleton_graph"},
+        ),
+        cluster_result=ClusterResult(
+            point_set=point_set,
+            labels=np.zeros(len(point_set), dtype=np.int64),
+            metadata={"method": "lee_skeleton_graph"},
+        ),
+        raw_shapes=[],
+        cleaned_shapes=[],
+        warnings=list(res.warnings),
+        score_strokes=list(res.strokes),
+    )
+
+
+def run_plaque_pipeline(
+    image_path: str | Path,
+    config: PipelineConfig | None = None,
+    *,
+    dot_columns: int = 120,
+    hanging_hole: bool = False,
+) -> PipelineResult:
+    """Convert a dramatic/full-frame image into a halftone Wood Plaque laser design."""
+    cfg = config or PipelineConfig()
+    plaque = generate_wood_plaque(
+        image_path,
+        dot_columns=dot_columns,
+        include_score_edges=cfg.include_score_lines,
+        hanging_hole=hanging_hole,
+    )
+    all_shapes = plaque.cut_shapes + plaque.engrave_shapes
+    cut_pts = [
+        np.asarray(p.exterior.coords, dtype=np.float64)
+        for s in plaque.cut_shapes
+        for p in s.polygons()
+    ]
+    merged_pts = np.vstack(cut_pts) if cut_pts else np.empty((0, 2), dtype=np.float64)
+    point_set = PointSet(
+        points=merged_pts,
+        metadata={"source": "wood_plaque", "path": str(image_path)},
+    )
+    return PipelineResult(
+        point_set=point_set,
+        neighbor_graph=NeighborGraph(
+            point_set=point_set,
+            edges=np.empty((0, 2), dtype=np.int64),
+            distances=np.empty(0, dtype=np.float64),
+            metadata={"method": "clahe_halftone_plaque"},
+        ),
+        cluster_result=ClusterResult(
+            point_set=point_set,
+            labels=np.zeros(len(point_set), dtype=np.int64),
+            metadata={"method": "clahe_halftone_plaque"},
+        ),
+        raw_shapes=all_shapes,
+        cleaned_shapes=all_shapes,
+        warnings=list(plaque.warnings),
+        cutout_layers=plaque.all_layers,
+        laser_preview_image=plaque.preview_rgb,
+        cutout_backend="clahe_halftone_plaque",
+        score_strokes=list(plaque.score_strokes),
     )
 
 

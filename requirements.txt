@@ -8,3 +8,9 @@ shapely==2.2.0
 opencv-python==5.1.0.95
 pillow==13.0.0
 PySide6==6.12.1
+scikit-image==0.26.0
+ezdxf==1.4.5
+
+# Optional Smart AI Cutout backend (local ONNX; falls back to GrabCut if omitted)
+# onnxruntime==1.32.0
+# rembg==2.0.98

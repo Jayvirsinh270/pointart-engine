@@ -195,19 +195,40 @@ def extract_cluster_boundaries(
     return results
 
 
+def _repair_and_extract_polygons(geom: shapely.Geometry) -> list[Polygon]:
+    """Repair an invalid Shapely geometry and return its valid non-empty Polygon parts."""
+    if geom.is_empty:
+        return []
+    candidate = geom if geom.is_valid else shapely.make_valid(geom)
+    if isinstance(candidate, Polygon):
+        return [candidate] if not candidate.is_empty and candidate.area > 0.0 else []
+    polys: list[Polygon] = []
+    if hasattr(candidate, "geoms"):
+        for sub in candidate.geoms:
+            polys.extend(_repair_and_extract_polygons(sub))
+    return polys
+
+
 def extract_mask_contours(
     mask: ArrayLike,
     *,
     min_area: float = 1.0,
     flip_y: bool = True,
+    use_tree_hierarchy: bool = True,
 ) -> BoundaryResult:
     """Extract validated 2D polygon contours from a binary raster mask using OpenCV.
+
+    Uses ``cv2.RETR_TREE`` by default to preserve arbitrary nesting depths (outer
+    boundaries, holes, islands inside holes, and holes inside islands) via even-odd
+    parent depth rules. Invalid polygons are repaired with ``shapely.make_valid``.
 
     Args:
         mask: 2D array where non-zero values represent foreground pixels.
         min_area: Minimum polygon area required to keep a contour (>= 0).
         flip_y: When True (default), convert image Y-down coordinates to
             ``cartesian_2d`` Y-up coordinates.
+        use_tree_hierarchy: When True (default), use ``cv2.RETR_TREE`` for arbitrary
+            nesting; when False, use legacy 2-level ``cv2.RETR_CCOMP``.
 
     Returns:
         A ``BoundaryResult`` containing validated ``Shape`` objects and warnings.
@@ -224,15 +245,17 @@ def extract_mask_contours(
         raise ValueError(f"min_area must be a non-negative finite number, got {min_area!r}.")
 
     binary = (mask_arr > 0).astype(np.uint8) * 255
+    retrieval_mode = cv2.RETR_TREE if use_tree_hierarchy else cv2.RETR_CCOMP
     contours, hierarchy = cv2.findContours(
         binary,
-        cv2.RETR_CCOMP,
+        retrieval_mode,
         cv2.CHAIN_APPROX_SIMPLE,
     )
 
     coord_system = DEFAULT_COORDINATE_SYSTEM if flip_y else "image_2d"
     metadata = {
         "method": "mask_contours",
+        "retrieval_mode": "RETR_TREE" if use_tree_hierarchy else "RETR_CCOMP",
         "min_area": float(min_area),
         "flip_y": bool(flip_y),
         "mask_shape": [int(mask_arr.shape[0]), int(mask_arr.shape[1])],
@@ -252,11 +275,24 @@ def extract_mask_contours(
             pts[:, 1] = (height - 1) - pts[:, 1]
         return pts
 
-    shapes: list[Shape] = []
-    for idx, contour in enumerate(contours):
-        # RETR_CCOMP: parent == -1 means outer boundary; children are holes.
+    children_map: dict[int, list[int]] = {i: [] for i in range(len(contours))}
+    depths: list[int] = [0] * len(contours)
+    for idx in range(len(contours)):
         parent_idx = int(hier[idx][3])
         if parent_idx != -1:
+            children_map[parent_idx].append(idx)
+        depth = 0
+        cursor = parent_idx
+        while cursor != -1:
+            depth += 1
+            cursor = int(hier[cursor][3])
+        depths[idx] = depth
+
+    shapes: list[Shape] = []
+    # Even depths (0, 2, 4, ...) are solid exterior shells / nested islands.
+    # Odd depths (1, 3, 5, ...) are interior holes belonging to their immediate parent shell.
+    for idx, contour in enumerate(contours):
+        if depths[idx] % 2 != 0:
             continue
 
         outer_pts = _to_xy(contour)
@@ -265,27 +301,40 @@ def extract_mask_contours(
             continue
 
         holes: list[NDArray[np.float64]] = []
-        child_idx = int(hier[idx][2])
-        while child_idx != -1:
+        for child_idx in children_map[idx]:
             hole_pts = _to_xy(contours[child_idx])
             if hole_pts.shape[0] >= 3:
                 holes.append(hole_pts)
-            child_idx = int(hier[child_idx][0])
 
-        poly = Polygon(outer_pts, holes=holes)
-        if poly.area < min_area:
-            continue
+        raw_poly = Polygon(outer_pts, holes=holes if holes else None)
+        if not raw_poly.is_valid:
+            reason = explain_validity(raw_poly)
+            repaired_polys = _repair_and_extract_polygons(raw_poly)
+            if not repaired_polys:
+                warnings.append(f"Invalid polygon for contour {idx} ({reason}); skipped.")
+                continue
+            warnings.append(f"Repaired invalid polygon for contour {idx} ({reason}).")
+        else:
+            repaired_polys = [raw_poly] if not raw_poly.is_empty and raw_poly.area > 0.0 else []
 
-        shape = _build_shape_from_polygon(
-            poly,
-            shape_id=f"contour_{len(shapes)}",
-            shape_type="contour",
-            coordinate_system=coord_system,
-            metadata=metadata,
-            warnings=warnings,
-        )
-        if shape is not None:
-            shapes.append(shape)
+        for poly in repaired_polys:
+            if poly.area < min_area:
+                continue
+            shape_meta = {
+                **metadata,
+                "hierarchy_depth": depths[idx],
+                "hole_count": len(poly.interiors),
+            }
+            shape = _build_shape_from_polygon(
+                poly,
+                shape_id=f"contour_{len(shapes)}",
+                shape_type="contour",
+                coordinate_system=coord_system,
+                metadata=shape_meta,
+                warnings=warnings,
+            )
+            if shape is not None:
+                shapes.append(shape)
 
     if len(shapes) > 1:
         warnings.append(

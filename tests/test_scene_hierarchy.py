@@ -33,12 +33,22 @@ def test_bird_hierarchy_select_edit_and_export_independently(tmp_path: Path) -> 
     assert selected.get_shape("wing").style["fill"] == "#ff006e"
     assert scene.get_shape("wing").style["fill"] != "#ff006e"
 
-    # Translate head and verify child beak moves with it
-    orig_beak_bounds = selected.get_shape("beak").bounds
+    # Translate head and verify child beak moves with it (including boundary_points)
+    orig_beak = selected.get_shape("beak")
+    orig_beak_bounds = orig_beak.bounds
+    orig_beak_bp = (
+        orig_beak.boundary_points.points.copy()
+        if orig_beak.boundary_points is not None
+        else None
+    )
     moved = selected.translate_part("head", dx=1.0, dy=0.5, include_children=True)
-    new_beak_bounds = moved.get_shape("beak").bounds
+    moved_beak = moved.get_shape("beak")
+    new_beak_bounds = moved_beak.bounds
     assert new_beak_bounds[0] == pytest.approx(orig_beak_bounds[0] + 1.0)
     assert new_beak_bounds[1] == pytest.approx(orig_beak_bounds[1] + 0.5)
+    if orig_beak_bp is not None and moved_beak.boundary_points is not None:
+        assert moved_beak.boundary_points.points[:, 0] == pytest.approx(orig_beak_bp[:, 0] + 1.0)
+        assert moved_beak.boundary_points.points[:, 1] == pytest.approx(orig_beak_bp[:, 1] + 0.5)
 
     # Export just the head + beak subtree independently
     head_svg = tmp_path / "bird_head.svg"

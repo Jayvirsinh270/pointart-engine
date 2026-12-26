@@ -10,7 +10,6 @@ from typing import Any
 import cv2
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
-from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import Delaunay
 
 from engine.data.point_set import DEFAULT_COORDINATE_SYSTEM, PointSet
@@ -200,15 +199,49 @@ def rasterize_smooth_point_mesh(
 
     pts = mesh.point_set.points
     colors = mesh.point_colors.astype(np.float32)
+    tris = mesh.triangles
 
-    xs = np.linspace(0.0, float(width - 1), out_w, dtype=np.float64)
-    # Cartesian Y-up: row 0 (top of output image) corresponds to y = height - 1
-    ys = np.linspace(float(height - 1), 0.0, out_h, dtype=np.float64)
-    grid_x, grid_y = np.meshgrid(xs, ys)
+    sx = (out_w - 1.0) / max(float(width - 1), 1e-9)
+    sy = (out_h - 1.0) / max(float(height - 1), 1e-9)
+    out = np.zeros((out_h, out_w, 3), dtype=np.float32)
 
-    interp = LinearNDInterpolator(pts, colors, fill_value=0.0)
-    rendered = interp(grid_x, grid_y)
-    return np.clip(np.round(rendered), 0, 255).astype(np.uint8)
+    # Direct barycentric rasterization over mesh.triangles (avoids rebuilding Qhull Delaunay).
+    for i0, i1, i2 in tris:
+        a, b, c = int(i0), int(i1), int(i2)
+        x0, y0 = float(pts[a, 0]) * sx, float((height - 1.0) - pts[a, 1]) * sy
+        x1, y1 = float(pts[b, 0]) * sx, float((height - 1.0) - pts[b, 1]) * sy
+        x2, y2 = float(pts[c, 0]) * sx, float((height - 1.0) - pts[c, 1]) * sy
+
+        denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if abs(denom) <= 1e-9:
+            continue
+
+        min_x = max(0, int(math.floor(min(x0, x1, x2))))
+        max_x = min(out_w - 1, int(math.ceil(max(x0, x1, x2))))
+        min_y = max(0, int(math.floor(min(y0, y1, y2))))
+        max_y = min(out_h - 1, int(math.ceil(max(y0, y1, y2))))
+        if max_x < min_x or max_y < min_y:
+            continue
+
+        px = np.arange(min_x, max_x + 1, dtype=np.float64)[None, :]
+        py = np.arange(min_y, max_y + 1, dtype=np.float64)[:, None]
+        inv_denom = 1.0 / denom
+        w0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) * inv_denom
+        w1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) * inv_denom
+        w2 = 1.0 - w0 - w1
+        inside = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+        if not np.any(inside):
+            continue
+
+        c0, c1, c2 = colors[a], colors[b], colors[c]
+        patch = (
+            w0[inside, None] * c0
+            + w1[inside, None] * c1
+            + w2[inside, None] * c2
+        )
+        out[min_y : max_y + 1, min_x : max_x + 1][inside] = patch
+
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
 
 
 def _prepare_rgb_image(

@@ -167,11 +167,14 @@ def _compute_point_radius(result: PipelineResult) -> float:
 def build_canvas_layers(
     scene: QGraphicsScene,
     result: PipelineResult,
+    *,
+    preview_mode: str = "cutout",
 ) -> CanvasLayers:
     """Populate ``scene`` with separate layers for points, edges, clusters, and boundaries.
 
     Converts ``cartesian_2d`` (+Y upward) coordinates into QGraphicsScene (+Y downward)
-    by negating the Y coordinate.
+    by negating the Y coordinate. ``preview_mode`` controls cutout rendering:
+    ``"cutout"`` (checkerboard RGBA subject) or ``"laser"`` (white sheet + engrave + cut).
     """
     scene.clear()
 
@@ -189,10 +192,44 @@ def build_canvas_layers(
     pts = result.point_set.points
     radius = _compute_point_radius(result)
 
-    # 0. Colored PointMesh / Smooth Gouraud Shading layer (if present)
+    # 0. Colored PointMesh / Smooth Gouraud Shading / Photo Cutout / Laser Preview layer
     triangle_items: list[QGraphicsPolygonItem] = []
     vert_to_triangles: dict[int, list[int]] = {}
-    if result.smooth_shading_image is not None and result.point_mesh is not None:
+    if preview_mode == "laser" and result.laser_preview_image is not None:
+        rgb = np.ascontiguousarray(result.laser_preview_image)
+        h_out, w_out = rgb.shape[:2]
+        qimg = QImage(
+            rgb.data,
+            w_out,
+            h_out,
+            w_out * 3,
+            QImage.Format.Format_RGB888,
+        ).copy()
+        pix_item = QGraphicsPixmapItem(QPixmap.fromImage(qimg))
+        pix_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        pix_item.setPos(0.0, -float(h_out - 1))
+        mesh_group.addToGroup(pix_item)
+    elif result.cutout_preview_image is not None:
+        rgba = np.ascontiguousarray(result.cutout_preview_image)
+        h_out, w_out = rgba.shape[:2]
+        yy, xx = np.mgrid[0:h_out, 0:w_out]
+        checker = np.where(((xx // 16) + (yy // 16)) % 2 == 0, 236, 208).astype(np.float32)
+        bg = np.stack((checker, checker, checker), axis=-1)
+        alpha = rgba[:, :, 3:4].astype(np.float32) / 255.0
+        comp = np.clip(rgba[:, :, :3].astype(np.float32) * alpha + bg * (1.0 - alpha), 0, 255).astype(np.uint8)
+        comp = np.ascontiguousarray(comp)
+        qimg = QImage(
+            comp.data,
+            w_out,
+            h_out,
+            w_out * 3,
+            QImage.Format.Format_RGB888,
+        ).copy()
+        pix_item = QGraphicsPixmapItem(QPixmap.fromImage(qimg))
+        pix_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        pix_item.setPos(0.0, -float(h_out - 1))
+        mesh_group.addToGroup(pix_item)
+    elif result.smooth_shading_image is not None and result.point_mesh is not None:
         rgb = np.ascontiguousarray(result.smooth_shading_image)
         h_out, w_out = rgb.shape[:2]
         qimg = QImage(
@@ -312,6 +349,13 @@ def build_canvas_layers(
             offset += count
 
     for idx, shape in enumerate(result.cleaned_shapes):
+        # Halftone dots are already rendered cleanly & quickly in laser_preview_image.
+        if (
+            shape.shape_type == "halftone_dot"
+            and preview_mode == "laser"
+            and result.laser_preview_image is not None
+        ):
+            continue
         default_color = QColor(CLUSTER_PALETTE[idx % len(CLUSTER_PALETTE)])
         stroke_hex = shape.style.get("stroke")
         fill_hex = shape.style.get("fill")
@@ -347,6 +391,25 @@ def build_canvas_layers(
             path_item.setPen(stroke_pen)
             path_item.setBrush(fill_brush)
             boundaries_group.addToGroup(path_item)
+
+    if result.score_strokes:
+        score_pen = QPen(QColor("#ff0000"))
+        score_pen.setCosmetic(True)
+        score_pen.setWidthF(1.3)
+        score_path = QPainterPath()
+        for stroke in result.score_strokes:
+            s_pts = stroke.points
+            if len(s_pts) < 2:
+                continue
+            score_path.moveTo(float(s_pts[0, 0]), -float(s_pts[0, 1]))
+            for x, y in s_pts[1:]:
+                score_path.lineTo(float(x), -float(y))
+            if stroke.closed:
+                score_path.closeSubpath()
+        score_item = QGraphicsPathItem(score_path)
+        score_item.setPen(score_pen)
+        score_item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        boundaries_group.addToGroup(score_item)
 
     scene.addItem(mesh_group)
     scene.addItem(edges_group)

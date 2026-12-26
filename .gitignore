@@ -11,6 +11,8 @@ __pycache__/
 # Generated data & outputs
 *.png
 *.svg
+*.dxf
+*.stl
 *.npz
 *.json
 !requirements*.json

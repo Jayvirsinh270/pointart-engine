@@ -17,6 +17,7 @@ from app.canvas import build_canvas_layers
 from app.main_window import MainWindow
 from engine.pipeline import (
     PipelineConfig,
+    run_combined_pipeline,
     run_image_mesh_pipeline,
     run_outline_pipeline,
     run_point_pipeline,
@@ -158,6 +159,36 @@ def test_main_window_outline_doc_warp_and_undo(tmp_path: Path) -> None:
         prev_path_count = len(window._current_result.outline_doc.paths)
         window._on_stroke_drawn([(10.0, 10.0), (20.0, 25.0), (35.0, 30.0)])
         assert len(window._current_result.outline_doc.paths) == prev_path_count + 1
+    finally:
+        window._thread_pool.waitForDone(2000)
+        window.close()
+
+
+def test_combined_mode_outline_edit_preserves_shading_and_mesh(tmp_path: Path) -> None:
+    """Editing outlines in Combined mode must keep point_mesh and smooth_shading_image."""
+    _get_qapp()
+    img = np.full((120, 160, 3), 235, dtype=np.uint8)
+    img[25:95, 45:115] = (40, 80, 180)
+    img_path = tmp_path / "combined.png"
+    Image.fromarray(img).save(img_path)
+
+    window = MainWindow()
+    try:
+        res = run_combined_pipeline(img_path, PipelineConfig(point_count=500, seed=3))
+        assert res.point_mesh is not None
+        assert res.smooth_shading_image is not None
+        assert res.outline_doc is not None
+        window._on_pipeline_finished(res)
+
+        pts = res.point_set.points
+        if len(pts) > 0:
+            window._on_drag_started(float(pts[0, 0]), float(pts[0, 1]))
+            window._on_warp_dragged(float(pts[0, 0]), float(pts[0, 1]), 5.0, -3.0)
+            assert window._current_result.point_mesh is not None
+            assert window._current_result.smooth_shading_image is not None
+            window._on_undo_edit()
+            assert window._current_result.point_mesh is not None
+            assert window._current_result.smooth_shading_image is not None
     finally:
         window._thread_pool.waitForDone(2000)
         window.close()

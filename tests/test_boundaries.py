@@ -74,6 +74,27 @@ def test_extract_mask_contours_with_hole_and_disconnected_shapes() -> None:
     assert 1 in hole_counts
 
 
+def test_extract_mask_contours_nested_hole_island_hole() -> None:
+    """RETR_TREE preserves 4-level nesting: outer -> hole -> island -> inner hole."""
+    mask = np.zeros((240, 240), dtype=np.uint8)
+    # Depth 0: outer square
+    cv2.rectangle(mask, (10, 10), (230, 230), 255, thickness=-1)
+    # Depth 1: hole inside outer square
+    cv2.rectangle(mask, (40, 40), (200, 200), 0, thickness=-1)
+    # Depth 2: nested island inside hole
+    cv2.rectangle(mask, (70, 70), (170, 170), 255, thickness=-1)
+    # Depth 3: inner hole inside nested island
+    cv2.rectangle(mask, (100, 100), (140, 140), 0, thickness=-1)
+
+    res = extract_mask_contours(mask, min_area=10.0, flip_y=True, use_tree_hierarchy=True)
+    assert res.metadata["retrieval_mode"] == "RETR_TREE"
+    assert len(res.shapes) == 2
+    assert all(s.is_valid for s in res.shapes)
+    depths = sorted(s.metadata["hierarchy_depth"] for s in res.shapes)
+    assert depths == [0, 2]
+    assert all(len(s.polygons()[0].interiors) == 1 for s in res.shapes)
+
+
 def test_extract_mask_contours_empty_and_validation() -> None:
     """Empty mask reports a warning; invalid mask shape or ratio raises ValueError."""
     empty_mask = np.zeros((32, 32), dtype=np.uint8)

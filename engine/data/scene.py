@@ -144,12 +144,24 @@ class Scene:
         for shape in self.shapes:
             if shape.shape_id in target_ids:
                 moved_geom = affinity.translate(shape.geometry, xoff=float(dx), yoff=float(dy))
+                moved_boundary = None
+                if shape.boundary_points is not None:
+                    shifted_pts = shape.boundary_points.points.copy()
+                    shifted_pts[:, 0] += float(dx)
+                    shifted_pts[:, 1] += float(dy)
+                    moved_boundary = PointSet(
+                        points=shifted_pts,
+                        point_ids=shape.boundary_points.point_ids,
+                        coordinate_system=shape.boundary_points.coordinate_system,
+                        attributes=shape.boundary_points.attributes,
+                        metadata=shape.boundary_points.metadata,
+                    )
                 updated_shapes.append(
                     Shape(
                         geometry=moved_geom,
                         shape_id=shape.shape_id,
                         shape_type=shape.shape_type,
-                        boundary_points=shape.boundary_points,
+                        boundary_points=moved_boundary,
                         parent_id=shape.parent_id,
                         child_ids=shape.child_ids,
                         style=shape.style,
